@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.1
+// @version      1.1.2
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -499,7 +499,7 @@
 .gsbot-btns button.warn{background:#ffe9e9;color:#c62828}
 #gsbot-panel.collapsed #gsbot-body{display:none}
 </style>
-<div id="gsbot-head"><b>GS 自动挂卖</b><span id="gsbot-ver">v${VERSION}</span><button id="gsbot-fold"
+<div id="gsbot-head"><b>UI Helper</b><span id="gsbot-ver">v${VERSION}</span><button id="gsbot-fold"
   style="border:0;background:transparent;color:#fff;cursor:pointer;font-size:13px">–</button></div>
 <div id="gsbot-body">
   <div id="gsbot-status">未启动</div>
@@ -692,6 +692,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
