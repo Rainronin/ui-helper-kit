@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.2
+// @version      1.1.3
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -421,9 +421,9 @@
               log("终态错误，停止重试", { message: r.message });
               break;
             }
-            // 限流/频繁 → 退避（上限 4s，别跨过窗口）；普通拒绝 → 固定间隔
+            // 限流/频繁 → 退避（上限 2s：窗口本身已节流，退避只为避开瞬时拥堵）
             if (/FREQUENT|RATE|TOO_MANY|LIMIT|BUSY/i.test(String(r.message || ""))) {
-              backoff = Math.min(backoff * 2, 4000);
+              backoff = Math.min(backoff * 2, 2000);
               log("疑似限流，退避 " + backoff + "ms", { message: r.message });
             } else {
               backoff = CFG.retryDelayMs;
@@ -692,6 +692,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
