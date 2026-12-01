@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.4
+// @version      1.1.5
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -271,7 +271,7 @@
     if (warmToken && warmAt && Date.now() - warmAt < 240000 && !usedTokens.has(warmToken)) {
       ts = { token: warmToken, ms: 0, warmed: true };
     } else {
-      ts = await getToken({ force: true });
+      ts = await getToken();   // 优先复用未用过的票，只有失效才 reset（频繁 reset 会让控件降级）
     }
     if (!ts || !ts.token) throw new Error("取不到可用的 Turnstile 票");
 
@@ -703,6 +703,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
