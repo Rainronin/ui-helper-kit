@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.5
+// @version      1.1.6
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -37,7 +37,7 @@
     stopOnFirstSuccess: true,
     maxAccounts: 1,
     maxAttempts: 30,     // 限额场景最多重试次数（30 次 × 1s ≈ 30s 的抢单窗口）
-    quotaBuffer: 0.8,    // 额度缓冲：只用 80% 额度，降低 prepare/submit 之间的竞态
+    quotaBuffer: 0.95,   // 额度缓冲：用 95% 额度吸收小幅缩水；只影响这一次，不会无限留尾
     retryDelayMs: 1000,
     maxTurnstileRetry: 3, // token 被判失效时最多重试几次（每次要换新票，频繁换票会触发人工验证）
     words: [],               // 12 词助记词：不写进脚本，按机器本地录入（localStorage: gsbot:words）
@@ -223,8 +223,8 @@
     const avail = Math.floor(Number(acc.available_gs || 0));
     let a = CFG.amountMode === "fixed" ? Math.min(avail, Math.floor(CFG.fixedAmount || 0)) : avail;
     if (S.quotaMax != null) {
-      // 额度缓冲：只用 80% 额度，避免 prepare 时够、submit 时额度已缩水的竞态
-      const buffered = Math.min(S.quotaMax, Math.max(100, Math.floor(S.quotaMax * (CFG.quotaBuffer || 0.8))));
+      // 额度缓冲：只留 5% 余量，避免“prepare 够、submit 不够”的小幅竞态
+      const buffered = Math.min(S.quotaMax, Math.max(100, Math.floor(S.quotaMax * (CFG.quotaBuffer || 0.95))));
       a = Math.min(a, buffered);
     }
     return a;
@@ -703,6 +703,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
