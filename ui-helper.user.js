@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.6
+// @version      1.1.7
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -346,7 +346,37 @@
         S.target = target;
         const tick = setInterval(() => UI.renderStatus(), 1000);
         log("目标时间 " + new Date(target).toLocaleString("zh-CN"), {});
+
+        // 开卖前巡检：页面一旦被遮住/切走立刻提醒，别等到 0 点才发现
+        const baseTitle = document.title;
+        let lastWarn = 0;
+        const patrol = setInterval(() => {
+          if (document.hidden) {
+            if (document.title.indexOf("⚠️") !== 0) document.title = "⚠️ 页面在后台 " + baseTitle;
+            if (Date.now() - lastWarn > 20000) {
+              lastWarn = Date.now();
+              log("⚠️ 页面在后台：Turnstile 不会出票，请把这个窗口切到最前（标题已变红字提示）");
+            }
+          } else if (document.title !== baseTitle) {
+            document.title = baseTitle;
+            log("页面已回到前台，恢复正常");
+          }
+        }, 2000);
+
         await sleepUntil(target - Math.max(2, CFG.prewarmSec) * 1000);
+        clearInterval(patrol);
+        if (document.title !== baseTitle) document.title = baseTitle;
+
+        // 预热前自检：可见性 / 票槽 / 基础配置
+        log("开卖前自检", {
+          hidden: document.hidden,
+          tokenInput: !!document.querySelector('[name="cf-turnstile-response"]'),
+          words: (CFG.words || []).length,
+          secretLen: String(CFG.totpSecret || "").length,
+          pins: CFG.pins
+        });
+        if (document.hidden) log("⚠️ 自检未通过：页面在后台，预热会一直等到你切回前台");
+
         log("开始预热");
         try {
           const ts = await getToken({ force: true, timeoutMs: 90000 });
@@ -703,6 +733,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
