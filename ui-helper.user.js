@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.3
+// @version      1.1.4
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -37,6 +37,7 @@
     stopOnFirstSuccess: true,
     maxAccounts: 1,
     maxAttempts: 30,     // 限额场景最多重试次数（30 次 × 1s ≈ 30s 的抢单窗口）
+    quotaBuffer: 0.8,    // 额度缓冲：只用 80% 额度，降低 prepare/submit 之间的竞态
     retryDelayMs: 1000,
     maxTurnstileRetry: 3, // token 被判失效时最多重试几次（每次要换新票，频繁换票会触发人工验证）
     words: [],               // 12 词助记词：不写进脚本，按机器本地录入（localStorage: gsbot:words）
@@ -142,7 +143,7 @@
   // 换 token：能复用就不 reset（反复 reset 会被 Cloudflare 降级成人工勾选）
   const getToken = async (opts = {}) => {
     if (!window.turnstile || typeof window.turnstile.reset !== "function") {
-      throw new Error("Turnstile 组件不在本页（请停留在挂卖安全确认页）");
+      throw new Error("Turnstile 组件不在本页：请先走到挂卖「安全确认」页（步骤 3/3）");
     }
     const cur = curToken();
     if (!opts.force && cur && !usedTokens.has(cur)) {
@@ -221,7 +222,11 @@
   const amountFor = (acc) => {
     const avail = Math.floor(Number(acc.available_gs || 0));
     let a = CFG.amountMode === "fixed" ? Math.min(avail, Math.floor(CFG.fixedAmount || 0)) : avail;
-    if (S.quotaMax != null) a = Math.min(a, S.quotaMax);
+    if (S.quotaMax != null) {
+      // 额度缓冲：只用 80% 额度，避免 prepare 时够、submit 时额度已缩水的竞态
+      const buffered = Math.min(S.quotaMax, Math.max(100, Math.floor(S.quotaMax * (CFG.quotaBuffer || 0.8))));
+      a = Math.min(a, buffered);
+    }
     return a;
   };
 
@@ -314,6 +319,12 @@
     if (!readToken()) { log("未登录，终止"); return "no-token"; }
     if (!CFG.totpSecret) { log("请先填 TOTP 种子"); return "no-secret"; }
     if (!CFG.words || CFG.words.length !== 12) { log("请先在面板填 12 个助记词（只存本机）"); return "no-words"; }
+    // Turnstile 只在「安全确认」这一步加载；不在该页就明确提示，别等到取票时才报错
+    if (!window.turnstile || !document.querySelector('[name="cf-turnstile-response"]')) {
+      log("当前页面没有 Turnstile 组件：请先在挂卖流程走到「安全确认」页（步骤 3/3）再点开始");
+      S.phase = "need-security-step";
+      return "no-widget";
+    }
     if (document.hidden) { log("页面在后台：请先把浏览器窗口切到前台再点开始"); return "need-visible"; }
     S.running = true;
     S.phase = "running";
@@ -692,6 +703,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
