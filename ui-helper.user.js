@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.7
+// @version      1.1.8
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -339,7 +339,7 @@
       // 校时
       try { await prepare(); log("校时 " + S.clockOffset + "ms"); } catch (e) { log("校时失败", { err: e.message }); }
 
-      let warmToken = null, warmAt = 0, prep = null, cands = null, target = 0;
+      let warmToken = null, warmAt = 0, prep = null, cands = null, target = 0, ready = null;
 
       if (CFG.schedule) {
         target = targetTime();
@@ -383,6 +383,21 @@
           warmToken = ts.token;
           warmAt = Date.now();
           log("token 就绪", { ms: ts.ms, len: ts.token.length });
+
+          // 预热即就绪：把 prepare / 去重 / 选号 / 额度都提前算好，0 点只算码+提交
+          const p0 = await prepare();
+          const qq = applyQuota(p0);
+          const skip0 = await pendingPins();
+          const c0 = pickAccounts(p0, skip0).slice(0, Math.max(1, CFG.maxAccounts));
+          if (p0.sellEnabled && c0.length) {
+            ready = { prep: p0, q: qq, cands: c0 };
+            log("预热就绪", {
+              position: p0.position, price: p0.price, remainEP: qq.quotaN, maxQty: qq.qmax,
+              pins: c0.map(a => Number(a.member.pin)), skip: [...skip0]
+            });
+          } else {
+            log("预热未就绪（窗口未开或无可用账户），0 点后再探", { enabled: p0.sellEnabled, cands: c0.length });
+          }
         } catch (e) {
           log("预热失败，开窗后重新取", { err: e.message });
         }
@@ -391,46 +406,78 @@
         log("到达 " + CFG.at, { driftMs: Math.round(now() - target) });
       }
 
-      // 开窗等待：开窗前 10 秒高频探（目标时刻的抖动），之后降到 1s
-      const openStart = Date.now();
-      const openDeadline = openStart + 120000;
-      let tries = 0;
-      while (true) {
-        if (stale()) { log("被新的运行/停止取代，退出"); return "superseded"; }
-        prep = await prepare();
-        tries++;
-        if (prep.sellEnabled) break;
-        if (Date.now() > openDeadline) { log("120s 内窗口未开放，终止"); S.phase = "timeout"; return "timeout"; }
-        const gap = (Date.now() - openStart < 10000) ? 200 : 1000;
-        if (tries % 15 === 1) log("窗口未开放，继续探…", { forbid: prep.forbid, gap });
-        await sleep(gap);
-      }
-      log("窗口已开放", { position: prep.position, accounts: prep.accounts.length, price: prep.price });
-
-      // 额度换算（进入循环前先算一次，循环内每轮重算）
-      // 注意：池子可能到 00:00:58 才刷新，额度不足时先等，不要直接退出
-      const quotaDeadline = Date.now() + 900000;
-      const quotaStart = Date.now();
-      let q0 = applyQuota(prep);
-      while (q0.qmax != null && q0.qmax < q0.minQty) {
-        if (stale()) { log("被新的运行/停止取代，退出"); return "superseded"; }
-        if (Date.now() > quotaDeadline) {
-          log("额度 15 分钟内未恢复（剩 " + q0.quotaN.toFixed(2) + " EP），停止");
-          S.phase = "quota-exhausted";
-          return "quota-exhausted";
+      // ===== 快路径：预热阶段已把 prepare / 去重 / 选号 / 额度算好 =====
+      let cachedPrep = null;
+      if (ready && ready.prep && ready.prep.sellEnabled && ready.cands && ready.cands.length
+          && !(ready.q.qmax != null && ready.q.qmax < ready.q.minQty)) {
+        prep = ready.prep;
+        cands = ready.cands;
+        cachedPrep = prep;
+        applyQuota(prep);
+        log("直接开火（复用预热参数）", {
+          driftMs: Math.round(now() - target),
+          position: prep.position,
+          pins: cands.map(a => Number(a.member.pin))
+        });
+      } else {
+        // 开窗等待：开窗前 10 秒高频探（目标时刻的抖动），之后降到 1s
+        const openStart = Date.now();
+        const openDeadline = openStart + 120000;
+        let tries = 0;
+        while (true) {
+          if (stale()) { log("被新的运行/停止取代，退出"); return "superseded"; }
+          try {
+            prep = await prepare();
+          } catch (e) {
+            log("prepare 失败（" + e.message + "），1.5s 后重试");
+            await sleep(1500);
+            continue;
+          }
+          tries++;
+          if (prep.sellEnabled) break;
+          if (Date.now() > openDeadline) { log("120s 内窗口未开放，终止"); S.phase = "timeout"; return "timeout"; }
+          const gap = (Date.now() - openStart < 10000) ? 200 : 1000;
+          if (tries % 15 === 1) log("窗口未开放，继续探…", { forbid: prep.forbid, gap });
+          await sleep(gap);
         }
-        log("额度不足（剩 " + q0.quotaN.toFixed(2) + " EP，需 ≥ " + (q0.minQty * q0.priceN).toFixed(2) + " EP），等池子刷新…");
-        await sleep(Date.now() - quotaStart < 120000 ? 400 : 1500);
-        prep = await prepare();
-        q0 = applyQuota(prep);
-      }
-      log("额度换算", { remainEP: q0.quotaN, price: q0.priceN, maxQty: q0.qmax, minQty: q0.minQty });
+        log("窗口已开放", { position: prep.position, accounts: prep.accounts.length, price: prep.price });
 
-      const skip = await pendingPins();
-      if (skip.size) log("跳过已有未完成挂卖的账户", { pins: [...skip] });
-      cands = pickAccounts(prep, skip).slice(0, Math.max(1, CFG.maxAccounts));
-      if (!cands.length) { log("没有符合条件的账户"); S.phase = "no-account"; return "no-account"; }
-      log("目标账户", { pins: cands.map(a => Number(a.member.pin)) });
+        // 额度换算（进入循环前先算一次，循环内每轮重算）
+        // 注意：池子可能到 00:00:58 才刷新，额度不足时先等，不要直接退出
+        const quotaDeadline = Date.now() + 900000;
+        const quotaStart = Date.now();
+        let q0 = applyQuota(prep);
+        let pErr = 0;
+        while (q0.qmax != null && q0.qmax < q0.minQty) {
+          if (stale()) { log("被新的运行/停止取代，退出"); return "superseded"; }
+          if (Date.now() > quotaDeadline) {
+            log("额度 15 分钟内未恢复（剩 " + q0.quotaN.toFixed(2) + " EP），停止");
+            S.phase = "quota-exhausted";
+            return "quota-exhausted";
+          }
+          log("额度不足（剩 " + q0.quotaN.toFixed(2) + " EP，需 ≥ " + (q0.minQty * q0.priceN).toFixed(2) + " EP），等池子刷新…");
+          // 900ms 起步：400ms 会触发服务端 COMMON_TOO_FREQUENT
+          await sleep(Date.now() - quotaStart < 120000 ? 900 : 2000);
+          try {
+            prep = await prepare();
+            pErr = 0;
+          } catch (e) {
+            pErr++;
+            const back = Math.min(15000, 1500 * pErr);
+            log("prepare 失败（" + e.message + "），退避 " + back + "ms 后继续");
+            await sleep(back);
+            continue;
+          }
+          q0 = applyQuota(prep);
+        }
+        log("额度换算", { remainEP: q0.quotaN, price: q0.priceN, maxQty: q0.qmax, minQty: q0.minQty });
+
+        const skip = await pendingPins();
+        if (skip.size) log("跳过已有未完成挂卖的账户", { pins: [...skip] });
+        cands = pickAccounts(prep, skip).slice(0, Math.max(1, CFG.maxAccounts));
+        if (!cands.length) { log("没有符合条件的账户"); S.phase = "no-account"; return "no-account"; }
+        log("目标账户", { pins: cands.map(a => Number(a.member.pin)) });
+      }
 
       for (const acc of cands) {
         let tsFail = 0;
@@ -439,11 +486,13 @@
         for (let attempt = 1; attempt <= Math.max(1, CFG.maxAttempts); attempt++) {
           if (stale()) { log("被新的运行/停止取代，退出"); return "superseded"; }
           try {
-            prep = await prepare(); // 每轮重取：抽题序号与剩余额度都会变
-            const qn = applyQuota(prep);
-            if (qn.qmax != null && qn.qmax < qn.minQty) {
-              log("额度已用尽（剩 " + qn.quotaN.toFixed(2) + " EP，不够 " + qn.minQty + " GS），停止");
-              break;
+            if (!(attempt === 1 && cachedPrep)) {
+              prep = await prepare(); // 每轮重取：抽题序号与剩余额度都会变
+              const qn = applyQuota(prep);
+              if (qn.qmax != null && qn.qmax < qn.minQty) {
+                log("额度已用尽（剩 " + qn.quotaN.toFixed(2) + " EP，不够 " + qn.minQty + " GS），停止");
+                break;
+              }
             }
             const r = await submitOne(prep, acc, attempt === 1 ? warmToken : pendingToken, attempt === 1 ? warmAt : tokenAt);
             pendingToken = null;
@@ -733,6 +782,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
