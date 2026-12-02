@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.8
+// @version      1.1.9
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -401,6 +401,24 @@
         } catch (e) {
           log("预热失败，开窗后重新取", { err: e.message });
         }
+
+        // 临门刷新：T-2s 再 prepare 一次，避免用 45 秒前的抽题挑战（可能导致“助记词错误”）
+        try {
+          await sleepUntil(target - 2000);
+          const pF = await prepare();
+          const qF = applyQuota(pF);
+          const skipF = await pendingPins();
+          const cF = pickAccounts(pF, skipF).slice(0, Math.max(1, CFG.maxAccounts));
+          if (pF.sellEnabled && cF.length) {
+            ready = { prep: pF, q: qF, cands: cF };
+            log("临门刷新", { position: pF.position, remainEP: qF.quotaN, maxQty: qF.qmax, pins: cF.map(a => Number(a.member.pin)) });
+          } else {
+            log("临门刷新未就绪，沿用预热参数", { enabled: pF.sellEnabled, cands: cF.length });
+          }
+        } catch (e) {
+          log("临门刷新失败，沿用预热参数", { err: e.message });
+        }
+
         await sleepUntil(target - 150);
         clearInterval(tick);
         log("到达 " + CFG.at, { driftMs: Math.round(now() - target) });
@@ -782,6 +800,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
