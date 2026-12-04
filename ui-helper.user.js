@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.10
+// @version      1.1.11
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -23,7 +23,7 @@
   const TOKEN_KEY = "xinghe-auth-token-v1";
   const STORE_KEY = "gsbot:cfg:v1";
   const LOG_LIMIT = 300;
-  const VERSION = "1.0.0";
+  const VERSION = "1.1.11";
 
   /* ================= 配置 ================= */
   const DEFAULT_CFG = {
@@ -38,6 +38,7 @@
     maxAccounts: 1,
     maxAttempts: 30,     // 限额场景最多重试次数（30 次 × 1s ≈ 30s 的抢单窗口）
     quotaBuffer: 0.95,   // 额度缓冲：用 95% 额度吸收小幅缩水；只影响这一次，不会无限留尾
+    fastRetryOnBusy: 2,  // BUSY 后立即用同票同码重试次数（0=关闭）。用于验证 BUSY 是否消费票/码
     retryDelayMs: 1000,
     maxTurnstileRetry: 3, // token 被判失效时最多重试几次（每次要换新票，频繁换票会触发人工验证）
     words: [],               // 12 词助记词：不写进脚本，按机器本地录入（localStorage: gsbot:words）
@@ -317,6 +318,26 @@
         if (wait) await sleep(wait);
       }
     }
+    // 实验：BUSY 类错误立刻用同一张票 + 同一个码重试，验证服务端是否已消费它们
+    // 若返回 BUSY → 说明没消费，可以高频重试；若返回 TURNSTILE/GOOGLE 错误 → 说明已消费，退回窗口等待
+    const busyRe = /BUSY|SETTLING/i;
+    let fast = 0;
+    while (j.code !== 0 && busyRe.test(String(j.message || "")) && fast < (CFG.fastRetryOnBusy || 0)) {
+      fast++;
+      await sleep(350);
+      try {
+        j = await api("/gs/sell/submit", body);
+      } catch (e) {
+        log("快速重试网络异常", { n: fast, err: e.message });
+        break;
+      }
+      log("快速重试#" + fast + "（复用同票同码）", { code: j.code, message: j.message });
+      if (/TURNSTILE|GOOGLE/i.test(String(j.message || ""))) {
+        log("→ 结论：BUSY 已消费票/码，必须换窗口");
+        break;
+      }
+    }
+
     const ok = j.code === 0;
     log(ok ? "✅ 挂卖成功 " + pin : "❌ 被拒 " + pin, { code: j.code, message: j.message, data: j.data || null });
     return { ok, pin, amount, code: j.code, message: j.message, data: j.data || null };
@@ -830,6 +851,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
