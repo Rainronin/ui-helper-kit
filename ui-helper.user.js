@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.13
+// @version      1.1.14
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -23,7 +23,7 @@
   const TOKEN_KEY = "xinghe-auth-token-v1";
   const STORE_KEY = "gsbot:cfg:v1";
   const LOG_LIMIT = 300;
-  const VERSION = "1.1.13";
+  const VERSION = "1.1.14";
 
   /* ================= 配置 ================= */
   const DEFAULT_CFG = {
@@ -220,12 +220,13 @@
     return { priceN, quotaN, minQty, qmax: S.quotaMax };
   };
 
-  const amountFor = (acc) => {
+  const amountFor = (acc, full) => {
     const avail = Math.floor(Number(acc.available_gs || 0));
     let a = CFG.amountMode === "fixed" ? Math.min(avail, Math.floor(CFG.fixedAmount || 0)) : avail;
     if (S.quotaMax != null) {
-      // 额度缓冲：只留 5% 余量，避免“prepare 够、submit 不够”的小幅竞态
-      const buffered = Math.min(S.quotaMax, Math.max(100, Math.floor(S.quotaMax * (CFG.quotaBuffer || 0.95))));
+      // 第一发全量开火（full=true）；后续重试才留 5% 缓冲，避免“prepare 够、submit 不够”的竞态
+      const factor = full ? 1 : (CFG.quotaBuffer || 0.95);
+      const buffered = Math.min(S.quotaMax, Math.max(100, Math.floor(S.quotaMax * factor)));
       a = Math.min(a, buffered);
     }
     return a;
@@ -266,9 +267,9 @@
     return d.getTime();
   };
 
-  const submitOne = async (prep, acc, warmToken, warmAt) => {
+  const submitOne = async (prep, acc, warmToken, warmAt, fullAmount) => {
     const pin = Number(acc.member.pin);
-    const amount = amountFor(acc);
+    const amount = amountFor(acc, fullAmount);
     const position = prep.position;
     if (!position) throw new Error("服务端没有下发抽题序号");
     const word = CFG.words[position - 1];
@@ -561,7 +562,7 @@
                 break;
               }
             }
-            const r = await submitOne(prep, acc, attempt === 1 ? warmToken : pendingToken, attempt === 1 ? warmAt : tokenAt);
+            const r = await submitOne(prep, acc, attempt === 1 ? warmToken : pendingToken, attempt === 1 ? warmAt : tokenAt, attempt === 1);
             pendingToken = null;
             results.push(r);
             if (r.ok) break;
@@ -848,6 +849,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
