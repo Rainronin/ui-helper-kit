@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.11
+// @version      1.1.12
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -23,7 +23,7 @@
   const TOKEN_KEY = "xinghe-auth-token-v1";
   const STORE_KEY = "gsbot:cfg:v1";
   const LOG_LIMIT = 300;
-  const VERSION = "1.1.11";
+  const VERSION = "1.1.12";
 
   /* ================= 配置 ================= */
   const DEFAULT_CFG = {
@@ -318,22 +318,35 @@
         if (wait) await sleep(wait);
       }
     }
-    // 实验：BUSY 类错误立刻用同一张票 + 同一个码重试，验证服务端是否已消费它们
-    // 若返回 BUSY → 说明没消费，可以高频重试；若返回 TURNSTILE/GOOGLE 错误 → 说明已消费，退回窗口等待
+    // 实验（用户假设：Google 码在 30 秒窗口内可重复使用）：
+    // BUSY 后换一张新票、继续用同一个码，立刻再打；若返回 GOOGLE 错误则说明该码已被消费。
     const busyRe = /BUSY|SETTLING/i;
+    const codeWindow = Math.floor(now() / 1000 / 30);
     let fast = 0;
     while (j.code !== 0 && busyRe.test(String(j.message || "")) && fast < (CFG.fastRetryOnBusy || 0)) {
+      if (Math.floor(now() / 1000 / 30) !== codeWindow) {
+        log("窗口已换，本次快速重试作废");
+        break;
+      }
       fast++;
-      await sleep(350);
+      let t2 = null;
+      try { t2 = await getToken({ force: true }); } catch (e) { log("快速重试取票失败", { err: e.message }); break; }
+      if (!t2 || !t2.token) break;
+      if (Math.floor(now() / 1000 / 30) !== codeWindow) { log("取票耗时跨窗，放弃本次快速重试"); break; }
+      body.turnstile_token = t2.token;
       try {
         j = await api("/gs/sell/submit", body);
       } catch (e) {
         log("快速重试网络异常", { n: fast, err: e.message });
         break;
       }
-      log("快速重试#" + fast + "（复用同票同码）", { code: j.code, message: j.message });
-      if (/TURNSTILE|GOOGLE/i.test(String(j.message || ""))) {
-        log("→ 结论：BUSY 已消费票/码，必须换窗口");
+      log("快速重试#" + fast + "（新票 + 同一个码）", { code: j.code, message: j.message });
+      if (/GOOGLE/i.test(String(j.message || ""))) {
+        log("→ 结论：该码在窗口内不可重复使用");
+        break;
+      }
+      if (/TURNSTILE/i.test(String(j.message || ""))) {
+        log("→ 结论：新票被判失效，快速重试无效");
         break;
       }
     }
@@ -851,6 +864,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
