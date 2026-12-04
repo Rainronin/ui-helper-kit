@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.12
+// @version      1.1.13
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -23,7 +23,7 @@
   const TOKEN_KEY = "xinghe-auth-token-v1";
   const STORE_KEY = "gsbot:cfg:v1";
   const LOG_LIMIT = 300;
-  const VERSION = "1.1.12";
+  const VERSION = "1.1.13";
 
   /* ================= 配置 ================= */
   const DEFAULT_CFG = {
@@ -32,7 +32,7 @@
     fixedAmount: 100,
     schedule: true,      // 是否定时
     at: "00:00:00",      // 目标时间
-    prewarmSec: 45,      // 提前多少秒预热 token（留足人工勾选人机验证的时间）
+    prewarmSec: 90,      // 提前多少秒预热 token（留足人工勾选人机验证的时间）
     dryRun: true,        // 模拟运行：停在提交前
     stopOnFirstSuccess: true,
     maxAccounts: 1,
@@ -320,7 +320,7 @@
     }
     // 实验（用户假设：Google 码在 30 秒窗口内可重复使用）：
     // BUSY 后换一张新票、继续用同一个码，立刻再打；若返回 GOOGLE 错误则说明该码已被消费。
-    const busyRe = /BUSY|SETTLING/i;
+    const busyRe = /BUSY|SETTLING|QUOTA/i;
     const codeWindow = Math.floor(now() / 1000 / 30);
     let fast = 0;
     while (j.code !== 0 && busyRe.test(String(j.message || "")) && fast < (CFG.fastRetryOnBusy || 0)) {
@@ -329,6 +329,8 @@
         break;
       }
       fast++;
+      // 额度类错误等久一点（池子要时间刷新），BUSY 类立即重打
+      await sleep(/QUOTA/i.test(String(j.message || "")) ? 1200 : 350);
       let t2 = null;
       try { t2 = await getToken({ force: true }); } catch (e) { log("快速重试取票失败", { err: e.message }); break; }
       if (!t2 || !t2.token) break;
@@ -472,32 +474,14 @@
         log("到达 " + CFG.at, { driftMs: Math.round(now() - target) });
       }
 
-      // ===== 快路径：预热已算好账户与去重结果，0 点只刷额度/抽题序号 =====
+      // ===== 快路径：不等额度，0 点直接开火；额度不够让服务端拒，再进窗口内重试 =====
       let cachedPrep = null;
       if (ready && ready.cands && ready.cands.length) {
         prep = ready.prep;
-        let q = applyQuota(prep);
-        const qDeadline = Date.now() + 900000;
-        while (q.qmax != null && q.qmax < q.minQty) {
-          if (stale()) { log("被新的运行/停止取代，退出"); return "superseded"; }
-          if (Date.now() > qDeadline) {
-            log("额度 15 分钟内未恢复（剩 " + q.quotaN.toFixed(2) + " EP），停止");
-            S.phase = "quota-exhausted";
-            return "quota-exhausted";
-          }
-          await sleep(700);
-          try {
-            prep = await prepare();
-          } catch (e) {
-            log("prepare 失败（" + e.message + "），1.5s 后重试");
-            await sleep(1500);
-            continue;
-          }
-          q = applyQuota(prep);
-        }
+        const q = applyQuota(prep);
         cands = ready.cands;
         cachedPrep = prep;
-        log("直接开火（额度已到位，复用预热账户）", {
+        log("直接开火（不等额度）", {
           driftMs: Math.round(now() - target),
           remainEP: q.quotaN, price: q.priceN, maxQty: q.qmax,
           position: prep.position,
@@ -864,6 +848,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
