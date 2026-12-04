@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.14
+// @version      1.1.15
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -23,7 +23,7 @@
   const TOKEN_KEY = "xinghe-auth-token-v1";
   const STORE_KEY = "gsbot:cfg:v1";
   const LOG_LIMIT = 300;
-  const VERSION = "1.1.14";
+  const VERSION = "1.1.15";
 
   /* ================= 配置 ================= */
   const DEFAULT_CFG = {
@@ -223,11 +223,11 @@
   const amountFor = (acc, full) => {
     const avail = Math.floor(Number(acc.available_gs || 0));
     let a = CFG.amountMode === "fixed" ? Math.min(avail, Math.floor(CFG.fixedAmount || 0)) : avail;
-    if (S.quotaMax != null) {
-      // 第一发全量开火（full=true）；后续重试才留 5% 缓冲，避免“prepare 够、submit 不够”的竞态
+    if (S.quotaMax != null && S.quotaMax < a) {
+      // 只有「额度算出来比账户总额少」时才受限：
+      // 首发按额度上限全量打，重试留 5% 余量吸收缩水；额度足够时完全不打折
       const factor = full ? 1 : (CFG.quotaBuffer || 0.95);
-      const buffered = Math.min(S.quotaMax, Math.max(100, Math.floor(S.quotaMax * factor)));
-      a = Math.min(a, buffered);
+      a = Math.min(S.quotaMax, Math.max(100, Math.floor(S.quotaMax * factor)));
     }
     return a;
   };
@@ -849,6 +849,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
