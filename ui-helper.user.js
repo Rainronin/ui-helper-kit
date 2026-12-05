@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.17
+// @version      1.1.18
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -23,49 +23,155 @@
   const TOKEN_KEY = "xinghe-auth-token-v1";
   const STORE_KEY = "gsbot:cfg:v1";
   const LOG_LIMIT = 300;
-  const VERSION = "1.1.17";
+  const VERSION = "1.1.18";
+  const TOKEN_MAX_AGE_MS = 240000;   // Turnstile 票超过 240s 视为临期，不再复用
+  const TOKEN_RENEW_MS = 210000;     // 蹲池子期间备用票超过 210s 自动续新票
 
   /* ================= 配置 ================= */
   const DEFAULT_CFG = {
-    pins: [],            // 勾选的账户 PIN
-    amountMode: "all",   // all | fixed
+    pins: [],                 // 勾选的账户 PIN；空数组 = 自动选可用量最大的子账户
+    amountMode: "all",        // all | fixed
     fixedAmount: 100,
-    schedule: true,      // 是否定时
-    at: "00:00:00",      // 目标时间
-    prewarmSec: 90,      // 提前多少秒预热 token（留足人工勾选人机验证的时间）
-    minGapMs: 2500,      // 两次提交之间的最小间隔，避免高频触发人机验证
-    dryRun: true,        // 模拟运行：停在提交前
+    schedule: true,           // 是否定时
+    at: "00:00:00",           // 目标时间
+    prewarmSec: 90,           // 提前多少秒预热 token（留足人工勾选人机验证的时间）
+    minGapMs: 2500,           // 两次提交之间的最小间隔，避免高频触发人机验证
+    maxShotsPerWindow: 2,     // 单个 30s TOTP 窗口内最多打几发（2 = 正常1发+同码补1刀，防连续 reset 降级）
+    dryRun: true,             // 模拟运行：停在提交前
     stopOnFirstSuccess: true,
     maxAccounts: 1,
-    maxAttempts: 30,     // 限额场景最多重试次数（30 次 × 1s ≈ 30s 的抢单窗口）
-    quotaBuffer: 0.95,   // 额度缓冲：用 95% 额度吸收小幅缩水；只影响这一次，不会无限留尾
-    fastRetryOnBusy: 1,  // BUSY 后窗口内重试次数（1=只补一刀；太多会把人机验证打成人工模式）
+    maxAttempts: 30,          // 最大总尝试发数
+    quotaBuffer: 0.95,        // 重试且额度小于账户可用量时，用 95% 额度吸收并发缩水
     retryDelayMs: 1000,
-    maxTurnstileRetry: 3, // token 被判失效时最多重试几次（每次要换新票，频繁换票会触发人工验证）
-    words: [],               // 12 词助记词：不写进脚本，按机器本地录入（localStorage: gsbot:words）
-    totpSecret: ""       // base32；留空则需手工填入
+    maxTurnstileRetry: 3,     // token 被判失效时最多重试几次
+    words: [],                // 12 词助记词：不写进脚本，只存本机 localStorage["gsbot:words"]
+    totpSecret: ""            // base32；只存本机 localStorage
   };
 
   const loadCfg = () => {
     try { return Object.assign({}, DEFAULT_CFG, JSON.parse(localStorage.getItem(STORE_KEY) || "{}")); }
     catch (e) { return Object.assign({}, DEFAULT_CFG); }
   };
-  const saveCfg = (c) => { try { localStorage.setItem(STORE_KEY, JSON.stringify(c)); } catch (e) {} };
+  const saveCfg = (c) => {
+    try {
+      const copy = Object.assign({}, c);
+      delete copy.words; // 助记词独立存于 gsbot:words
+      localStorage.setItem(STORE_KEY, JSON.stringify(copy));
+    } catch (e) {}
+  };
 
   const CFG = loadCfg();
-  // 助记词只从本机 localStorage 读，脚本本身不携带
   try {
     const w = JSON.parse(localStorage.getItem("gsbot:words") || "[]");
     if (Array.isArray(w) && w.length === 12) CFG.words = w;
   } catch (e) {}
-  const S = { running: false, phase: "idle", log: [], clockOffset: 0, last: null, accounts: [], target: 0, quotaMax: null, lastCodeWindow: 0, lastSubmitAt: 0 };
+
+  const S = {
+    running: false,
+    phase: "idle",
+    log: [],
+    clockOffset: 0,
+    offsetLo: -Infinity,
+    offsetHi: Infinity,
+    bestRtt: Infinity,
+    last: null,
+    accounts: [],
+    target: 0,
+    quotaMax: null,
+    lastSubmitAt: 0
+  };
   const now = () => Date.now() + S.clockOffset;
 
-  /* ================= 工具 ================= */
+  /* ================= 工具与防节流计时器 ================= */
   const pad = (n, w = 2) => String(n).padStart(w, "0");
   const hhmmss = (d) => pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
   const stamp = () => { const d = new Date(now()); return hhmmss(d) + "." + pad(d.getMilliseconds(), 3); };
-  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+  // 使用内联 Web Worker 驱动定时，规避浏览器对非焦点窗口主线程 setTimeout 的 1s~60s 节流
+  let timerWorker = null;
+  let timerSeq = 0;
+  const timerPending = new Map();
+  const initWorkerTimer = () => {
+    if (timerWorker !== null || typeof Worker === "undefined" || typeof Blob === "undefined") return;
+    try {
+      const code = "const m=new Map();onmessage=e=>{const{id,ms,cancel}=e.data||{};if(cancel){clearTimeout(m.get(id));m.delete(id);return;}const t=setTimeout(()=>{m.delete(id);postMessage(id);},ms);m.set(id,t);};";
+      const url = URL.createObjectURL(new Blob([code], { type: "application/javascript" }));
+      timerWorker = new Worker(url);
+      URL.revokeObjectURL(url);
+      timerWorker.onmessage = (e) => {
+        const fn = timerPending.get(e.data);
+        if (fn) { timerPending.delete(e.data); fn(); }
+      };
+      timerWorker.onerror = () => {
+        timerWorker = false;
+        const pending = [...timerPending.values()];
+        timerPending.clear();
+        for (const fn of pending) setTimeout(fn, 20);
+      };
+    } catch (e) {
+      timerWorker = false;
+    }
+  };
+
+  const rawSleep = (ms) => {
+    const d = Math.max(0, Math.floor(ms));
+    if (d === 0) return Promise.resolve();
+    initWorkerTimer();
+    if (timerWorker) {
+      return new Promise((resolve) => {
+        const id = ++timerSeq;
+        timerPending.set(id, resolve);
+        timerWorker.postMessage({ id, ms: d });
+      });
+    }
+    return new Promise((r) => setTimeout(r, d));
+  };
+
+  // 可被换代锁立即打断的分片睡眠
+  const sleep = async (ms, isStale) => {
+    const end = Date.now() + Math.max(0, ms);
+    while (true) {
+      if (isStale && isStale()) return false;
+      const left = end - Date.now();
+      if (left <= 0) return true;
+      await rawSleep(Math.min(left, 250));
+    }
+  };
+
+  const sleepUntil = async (ts, isStale) => {
+    while (true) {
+      if (isStale && isStale()) return false;
+      const r = ts - now();
+      if (r <= 0) return true;
+      await rawSleep(Math.min(r, 1000));
+    }
+  };
+
+  const sleepUntilTight = async (ts, isStale) => {
+    while (true) {
+      if (isStale && isStale()) return false;
+      const r = ts - now();
+      if (r <= 0) return true;
+      await rawSleep(r > 200 ? 40 : Math.max(1, Math.floor(r)));
+    }
+  };
+
+  // 短提示音：后台遮挡或转人工验证时提醒切回窗口
+  const beep = (freq = 880, durMs = 160) => {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.frequency.value = freq;
+      gain.gain.value = 0.08;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      setTimeout(() => { try { osc.stop(); ctx.close(); } catch (e) {} }, durMs);
+    } catch (e) {}
+  };
 
   const log = (msg, extra) => {
     const row = { t: stamp(), msg, extra: extra || null };
@@ -80,10 +186,13 @@
     console.log("[GSBot]", msg, extra || "");
   };
 
+  /* ================= TOTP 与网络请求 ================= */
+  const cleanBase32 = (s) => String(s || "").toUpperCase().replace(/[\s=-]+/g, "");
+
   const b32decode = (s) => {
     const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let bits = "";
-    for (const c of String(s).toUpperCase().replace(/=+$/, "")) {
+    for (const c of cleanBase32(s)) {
       const i = A.indexOf(c);
       if (i < 0) continue;
       bits += i.toString(2).padStart(5, "0");
@@ -94,22 +203,30 @@
   };
 
   let hmacKey = null;
+  let hmacSecret = "";
   const totp = async () => {
-    if (!CFG.totpSecret) throw new Error("未配置 TOTP 种子");
-    if (!hmacKey) {
+    const sec = cleanBase32(CFG.totpSecret);
+    if (!sec) throw new Error("未配置 TOTP 种子");
+    if (!hmacKey || hmacSecret !== sec) {
       hmacKey = await crypto.subtle.importKey(
-        "raw", b32decode(CFG.totpSecret), { name: "HMAC", hash: "SHA-1" }, false, ["sign"]);
+        "raw", b32decode(sec), { name: "HMAC", hash: "SHA-1" }, false, ["sign"]
+      );
+      hmacSecret = sec;
     }
-    const ctr = Math.floor(now() / 1000 / 30);
+    const ctr = Math.floor(now() / 30000);
     const buf = new ArrayBuffer(8);
     const dv = new DataView(buf);
-    dv.setUint32(4, ctr);
+    dv.setUint32(0, Math.floor(ctr / 0x100000000));
+    dv.setUint32(4, ctr >>> 0);
     const sig = new Uint8Array(await crypto.subtle.sign("HMAC", hmacKey, buf));
     const off = sig[sig.length - 1] & 0x0f;
     const v = (((sig[off] & 0x7f) << 24) | (sig[off + 1] << 16) | (sig[off + 2] << 8) | sig[off + 3]) % 1000000;
     return String(v).padStart(6, "0");
   };
-  const otpRemain = () => 30 - (Math.floor(now() / 1000) % 30);
+
+  const otpWin = () => Math.floor(now() / 30000);
+  const otpRemainMs = () => 30000 - (((now() % 30000) + 30000) % 30000);
+  const otpRemain = () => Math.ceil(otpRemainMs() / 1000);
 
   const readToken = () => {
     const raw = sessionStorage.getItem(TOKEN_KEY);
@@ -120,50 +237,108 @@
     } catch (e) { return raw; }
   };
 
-  const api = async (path, body) => {
+  const updateClockFromHeader = (dateHdr, tReq, tRes) => {
+    if (!dateHdr) return;
+    const rtt = tRes - tReq;
+    // 慢请求（>=2.5s，如开抢拥堵 10~30s）绝不用于校时，防止把排队耗时算进时钟偏移污染 TOTP
+    if (rtt < 0 || rtt >= 2500) return;
+    const srvSecMs = Date.parse(dateHdr);
+    if (Number.isNaN(srvSecMs)) return;
+    // HTTP Date 头向下取整到秒：真实服务器时间落在 [srvSecMs, srvSecMs + 999]
+    // 用区间交集法收窄偏差范围；若本机 NTP 正常（0 在区间内）则保持 0 偏移，杜绝整秒截断引起的抢跑或±1s跳变
+    const mid = tReq + rtt / 2;
+    const margin = rtt / 2 + 30;
+    const lo = Math.floor(srvSecMs - mid - margin);
+    const hi = Math.ceil(srvSecMs + 999 - mid + margin);
+    if (lo > S.offsetHi || hi < S.offsetLo) {
+      S.offsetLo = lo;
+      S.offsetHi = hi;
+    } else {
+      S.offsetLo = Math.max(S.offsetLo, lo);
+      S.offsetHi = Math.min(S.offsetHi, hi);
+    }
+    if (rtt < S.bestRtt) S.bestRtt = rtt;
+    S.clockOffset = (S.offsetLo <= 0 && 0 <= S.offsetHi)
+      ? 0
+      : Math.round((S.offsetLo + S.offsetHi) / 2);
+  };
+
+  const api = async (path, body, timeoutMs = 8000) => {
     const tok = readToken();
     if (!tok) throw new Error("登录令牌不存在，请确认已登录且在本页");
-    const r = await fetch(API + path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + tok },
-      body: JSON.stringify(body || {})
-    });
-    const sd = r.headers.get("date");
-    if (sd) S.clockOffset = new Date(sd).getTime() - Date.now();
-    const txt = await r.text();
-    let j = null;
-    try { j = JSON.parse(txt); } catch (e) {}
-    if (!j) throw new Error("非 JSON 响应 " + r.status);
-    return j;
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = ctrl && timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    const tReq = Date.now();
+    try {
+      const r = await fetch(API + path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + tok },
+        body: JSON.stringify(body || {}),
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      const tRes = Date.now();
+      updateClockFromHeader(r.headers.get("date"), tReq, tRes);
+      const txt = await r.text();
+      let j = null;
+      try { j = JSON.parse(txt); } catch (e) {}
+      if (!j) throw new Error("非 JSON 响应 " + r.status);
+      return j;
+    } catch (e) {
+      if (e && e.name === "AbortError") throw new Error("请求超时（>" + Math.round(timeoutMs / 1000) + "s）");
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   };
 
   /* ================= Turnstile ================= */
   const tokenInput = () => document.querySelector('[name="cf-turnstile-response"]');
   const curToken = () => { const e = tokenInput(); return e ? e.value : ""; };
-  const usedTokens = new Set();   // 服务端一次性消费，用过的 token 不再复用
+  const usedTokens = new Set();   // 服务端严格一次性消费，所有发出的票必记入此集合
 
-  // 换 token：能复用就不 reset（反复 reset 会被 Cloudflare 降级成人工勾选）
+  const waitVisible = async (maxMs = 180000, isStale) => {
+    if (!document.hidden) return true;
+    log("⚠️ 页面在后台，Turnstile 无法出票，请切回该标签页");
+    beep(660, 200);
+    const t0 = Date.now();
+    while (document.hidden && Date.now() - t0 < maxMs) {
+      if (!(await sleep(250, isStale))) return false;
+    }
+    if (document.hidden) return false;
+    log("页面已回到前台");
+    return true;
+  };
+
+  // 换 token：未消费且未要求强制刷新时直接复用，避免无意义 reset 触发人工勾选
   const getToken = async (opts = {}) => {
-    if (!window.turnstile || typeof window.turnstile.reset !== "function") {
-      throw new Error("Turnstile 组件不在本页：请先走到挂卖「安全确认」页（步骤 3/3）");
+    const isStale = opts.isStale;
+    if (isStale && isStale()) throw new Error("已停止");
+    if (!window.turnstile || typeof window.turnstile.reset !== "function" || !tokenInput()) {
+      throw new Error("Turnstile 组件不在本页：请确认停留在挂卖「安全确认」页（步骤 3/3）");
     }
     const cur = curToken();
     if (!opts.force && cur && !usedTokens.has(cur)) {
       return { token: cur, ms: 0, cached: true };
     }
-    if (!(await waitVisible())) throw new Error("页面一直不在前台，取不到 Turnstile token");
+    if (!(await waitVisible(180000, isStale))) throw new Error("页面一直不在前台或已停止，取不到 Turnstile token");
     const before = curToken();
+    if (before) usedTokens.add(before); // 即将被 reset 替换的旧值标记作废，防止读回旧值
     const t0 = Date.now();
     try { window.turnstile.reset(); } catch (e) {}
     let warned = false;
     const limit = opts.timeoutMs || 90000;
     while (Date.now() - t0 < limit) {
-      await sleep(200);
-      if (document.hidden) await waitVisible();
+      if (!(await sleep(200, isStale))) throw new Error("已停止");
+      if (document.hidden) {
+        if (!(await waitVisible(180000, isStale))) throw new Error("页面在后台，取票中断");
+      }
       const v = curToken();
-      if (v && v !== before) { return { token: v, ms: Date.now() - t0 }; }
+      if (v && v !== before && !usedTokens.has(v)) {
+        return { token: v, ms: Date.now() - t0 };
+      }
       if (!warned && Date.now() - t0 > 8000) {
         warned = true;
+        beep(520, 220);
         log("⚠️ 人机验证可能转成人工模式：请在页面上勾选“请验证您是真人”，脚本会继续等待");
       }
     }
@@ -171,8 +346,8 @@
   };
 
   /* ================= 业务 ================= */
-  const prepare = async () => {
-    const j = await api("/gs/sell/prepare", {});
+  const prepare = async (timeoutMs = 8000) => {
+    const j = await api("/gs/sell/prepare", {}, timeoutMs);
     if (j.code !== 0) throw new Error("prepare 失败：" + (j.message || j.code));
     const d = j.data || {};
     return {
@@ -189,17 +364,24 @@
     };
   };
 
+  const fetchPendingOrders = async () => {
+    const j = await api("/gs/my/sell/list", {}, 8000);
+    const list = (j.data && j.data.list) || [];
+    return list.filter(x => !/DONE|CANCEL|FAIL|REJECT/i.test(String(x.status || "")));
+  };
+
   const pendingPins = async () => {
     try {
-      const j = await api("/gs/my/sell/list", {});
-      const list = (j.data && j.data.list) || [];
-      return new Set(list.filter(x => !/DONE|CANCEL|FAIL|REJECT/i.test(String(x.status || "")))
-        .map(x => x.member && Number(x.member.pin)));
-    } catch (e) { log("查重失败，跳过", { err: e.message }); return new Set(); }
+      const active = await fetchPendingOrders();
+      return new Set(active.map(x => x.member && Number(x.member.pin)).filter(Boolean));
+    } catch (e) {
+      log("查重失败，跳过", { err: e.message });
+      return new Set();
+    }
   };
 
   const pickAccounts = (prep, skip) => {
-    const min = Number(prep.rules.min_amount_sub || prep.rules.min_amount_main || 0) || 0;
+    const min = Number(prep.rules.min_amount_sub || prep.rules.min_amount_main || 100) || 100;
     let list = (prep.accounts || []).filter(a => a && a.member);
     if (CFG.pins.length) {
       list = list.filter(a => CFG.pins.includes(Number(a.member.pin)))
@@ -216,81 +398,140 @@
     const priceN = Number(p.price || 0);
     const quotaN = Number((p.quota || {}).daily_remain || 0);
     const minQty = Number(p.rules.min_amount_sub || p.rules.min_amount_main || 100) || 100;
-    if ((p.quota || {}).enabled && priceN > 0) S.quotaMax = Math.max(0, Math.floor(quotaN / priceN));
-    else S.quotaMax = null;
+    if ((p.quota || {}).enabled !== false && priceN > 0 && p.quota && p.quota.daily_remain !== undefined) {
+      S.quotaMax = Math.max(0, Math.floor(quotaN / priceN));
+    } else {
+      S.quotaMax = null;
+    }
     return { priceN, quotaN, minQty, qmax: S.quotaMax };
   };
 
-  const amountFor = (acc, full) => {
+  const amountFor = (acc, ignoreQuota) => {
     const avail = Math.floor(Number(acc.available_gs || 0));
     let a = CFG.amountMode === "fixed" ? Math.min(avail, Math.floor(CFG.fixedAmount || 0)) : avail;
-    // 首发（full=true）完全不受额度限制：按账户全量打出去，让服务端判额度
-    // 重试时才按额度上限并留 5% 余量
-    if (!full && S.quotaMax != null && S.quotaMax < a) {
+    // 0 点盲打首发（ignoreQuota=true）完全不看旧额度，直接按账户全量出击；
+    // 后续重试仅在“池子上限小于目标量”时按池子上限×缓冲系数截断，池子够大时绝不打折
+    if (!ignoreQuota && S.quotaMax != null && S.quotaMax < a) {
       const factor = CFG.quotaBuffer || 0.95;
       a = Math.min(S.quotaMax, Math.max(100, Math.floor(S.quotaMax * factor)));
     }
     return a;
   };
 
-  const sleepUntilTight = async (ts) => {
-    while (true) {
-      const r = ts - now();
-      if (r <= 0) return;
-      await sleep(r > 200 ? 50 : Math.max(1, Math.floor(r)));
-    }
-  };
-
-  const sleepUntil = async (ts) => {
-    while (true) {
-      const r = ts - now();
-      if (r <= 0) return;
-      await sleep(Math.min(r, 5000));
-    }
-  };
-
-  // 后台标签页里 Turnstile 不会出票，必须等页面回到前台
-  const waitVisible = async (maxMs = 180000) => {
-    if (!document.hidden) return true;
-    log("⚠️ 页面在后台，Turnstile 无法出票，请切回该标签页");
-    const t0 = Date.now();
-    while (document.hidden && Date.now() - t0 < maxMs) await sleep(250);
-    if (document.hidden) return false;
-    log("页面已回到前台");
-    return true;
-  };
-
   const targetTime = () => {
     const [h, m, s] = (CFG.at || "00:00:00").split(":").map(Number);
-    const d = new Date();
+    const d = new Date(now());
     d.setHours(h || 0, m || 0, s || 0, 0);
-    if (d.getTime() <= Date.now()) d.setDate(d.getDate() + 1);
+    if (d.getTime() <= now()) d.setDate(d.getDate() + 1);
     return d.getTime();
   };
 
-  const submitOne = async (prep, acc, warmToken, warmAt, fullAmount) => {
+  // 蹲额度池刷新：每 900ms 轮询 prepare，同时后台静默备好一张新票，池子一刷出来即可 0ms 瞬发
+  const waitForQuotaPool = async (initialPrep, needPrefetch, currentReady, isStale) => {
+    let prep = initialPrep;
+    let q = applyQuota(prep);
+    let readyTok = currentReady && currentReady.token && !usedTokens.has(currentReady.token) ? currentReady : null;
+    let prefetchJob = null;
+    let lastPrefetchFailAt = 0;
+
+    const ensurePrefetch = () => {
+      if (CFG.dryRun || prefetchJob) return;
+      if (lastPrefetchFailAt && Date.now() - lastPrefetchFailAt < 15000) return;
+      const expired = readyTok && (Date.now() - readyTok.at > TOKEN_RENEW_MS);
+      if ((!readyTok || expired) && (needPrefetch || expired)) {
+        const t0 = Date.now();
+        prefetchJob = getToken({ force: !!expired || usedTokens.size > 0, isStale })
+          .then((res) => {
+            if (res && res.token) {
+              readyTok = { token: res.token, at: Date.now(), ms: res.ms };
+              lastPrefetchFailAt = 0;
+              log("蹲额度期间备票就绪", { ms: Date.now() - t0, len: res.token.length });
+            }
+          })
+          .catch((e) => {
+            lastPrefetchFailAt = Date.now();
+            log("蹲额度备票失败，15s 后再试或出池现场取", { err: e.message });
+          })
+          .finally(() => { prefetchJob = null; });
+      }
+    };
+
+    const start = Date.now();
+    const deadline = start + 900000; // 最多蹲 15 分钟
+    let pErr = 0;
+    let pollCount = 0;
+
+    while (q.qmax != null && q.qmax < q.minQty) {
+      if (isStale()) return { aborted: true };
+      if (Date.now() > deadline) {
+        log("额度 15 分钟内未恢复（剩 " + q.quotaN.toFixed(2) + " EP），停止");
+        return { exhausted: true, prep, q, readyTok };
+      }
+      ensurePrefetch();
+      if (pollCount % 5 === 0) {
+        log("额度不足（剩 " + q.quotaN.toFixed(2) + " EP，需 ≥ " + (q.minQty * q.priceN).toFixed(2) + " EP），等池子刷新…");
+      }
+      pollCount++;
+      const gap = Date.now() - start < 120000 ? 900 : 2000;
+      if (!(await sleep(gap, isStale))) return { aborted: true };
+      try {
+        prep = await prepare(6000);
+        pErr = 0;
+        q = applyQuota(prep);
+      } catch (e) {
+        pErr++;
+        const back = Math.min(10000, 1200 * pErr);
+        log("prepare 异常（" + e.message + "），退避 " + back + "ms");
+        if (!(await sleep(back, isStale))) return { aborted: true };
+      }
+    }
+
+    if (prefetchJob) {
+      try { await prefetchJob; } catch (e) {}
+    }
+    return { prep, q, readyTok };
+  };
+
+  // 单发提交：负责票据获取与登记、最小间隔与 TOTP 换窗保护、慢请求防重确认
+  const submitOne = async (prep, acc, readyTok, ignoreQuota, winTracker, isStale) => {
     const pin = Number(acc.member.pin);
-    const amount = amountFor(acc, fullAmount);
+    const amount = amountFor(acc, ignoreQuota);
     if (amount < 100) throw new Error("可卖数量不足 100 GS（当前 " + amount + "）");
     const position = prep.position;
     if (!position) throw new Error("服务端没有下发抽题序号");
     const word = CFG.words[position - 1];
     if (!word) throw new Error("助记词表缺少第 " + position + " 个词");
 
-    // 预热 token 超过 240s 视为过期，重新取
-    let ts;
-    // 只有预热的票可以复用；其余一律强制换新票，避免拿到被别人/上一轮消费过的废票
-    if (warmToken && warmAt && Date.now() - warmAt < 240000 && !usedTokens.has(warmToken)) {
-      ts = { token: warmToken, ms: 0, warmed: true };
+    let ts = null;
+    if (readyTok && readyTok.token && readyTok.at && (Date.now() - readyTok.at < TOKEN_MAX_AGE_MS) && !usedTokens.has(readyTok.token)) {
+      ts = { token: readyTok.token, ms: 0, warmed: true };
     } else {
-      ts = await getToken();   // 优先复用未用过的票，只有失效才 reset（频繁 reset 会让控件降级）
+      ts = await getToken({ force: usedTokens.size > 0, isStale });
     }
     if (!ts || !ts.token) throw new Error("取不到可用的 Turnstile 票");
 
-    if (otpRemain() < 4) { log("临近换窗，等 " + (otpRemain() + 1) + "s"); await sleep((otpRemain() + 1) * 1000); }
+    // 遵守两次提交最小间隔（默认 ≥2.5s），防止触发高频风控
+    if (S.lastSubmitAt > 0) {
+      const gapWait = (CFG.minGapMs || 2500) - (now() - S.lastSubmitAt);
+      if (gapWait > 0) {
+        if (!(await sleep(gapWait, isStale))) throw new Error("已停止");
+      }
+    }
+
+    // TOTP 窗口保护：剩余不足 2.5s 时精确等到跨入新窗口（避免在途拥堵导致服务端验码跨窗过期）
+    const remMs = otpRemainMs();
+    if (remMs < 2500) {
+      const waitW = remMs + 80;
+      log("TOTP 临近换窗，精确等待 " + (waitW / 1000).toFixed(2) + "s");
+      if (!(await sleep(waitW, isStale))) throw new Error("已停止");
+    }
+
     const code = await totp();
-    S.lastSubmitAt = now();
-    S.lastCodeWindow = Math.floor(now() / 1000 / 30);
+    const curW = otpWin();
+    if (winTracker.win !== curW) {
+      winTracker.win = curW;
+      winTracker.shots = 0;
+    }
 
     const body = {
       amount: String(amount),
@@ -300,61 +541,56 @@
       turnstile_token: ts.token
     };
 
-    log("提交 " + pin, { amount, position, word, tokenMs: ts.ms, tokenLen: ts.token.length, otpRemain: otpRemain() });
+    log("提交 " + pin, {
+      amount, position, word,
+      tokenMs: ts.ms, tokenLen: ts.token.length,
+      otpRemain: otpRemain(), winShot: winTracker.shots + 1
+    });
 
     if (CFG.dryRun) {
       S.phase = "dry-run";
       log("模拟运行：已停在提交前");
-      return { ok: true, dryRun: true, pin, amount, body: Object.assign({}, body, { turnstile_token: "<" + ts.token.length + " chars>", google_code: "<hidden>" }) };
+      return {
+        ok: true, dryRun: true, pin, amount,
+        body: Object.assign({}, body, { turnstile_token: "<" + ts.token.length + " chars>", google_code: "<hidden>" })
+      };
     }
 
-    usedTokens.add(ts.token);   // 一旦发出即视为已消费，重试必须换新票
-    // 网络层快速重发：请求大概率没到服务端，本次票仍可用，不浪费一次换票（4s）
-    let j = null, netTries = 0;
+    // 一旦决定发送，立即记入已消费票集合，杜绝后续误复用
+    usedTokens.add(ts.token);
+    S.lastSubmitAt = now();
+    winTracker.shots++;
+
+    let j = null;
+    let netTries = 0;
     while (true) {
+      const tSub = Date.now();
       try {
-        j = await api("/gs/sell/submit", body);
+        j = await api("/gs/sell/submit", body, 28000);
         break;
       } catch (e) {
-        netTries++;
-        if (netTries > 3) throw e;
-        const wait = [0, 120, 250, 400][netTries] || 400;
-        log("网络错误，快速重发 " + netTries + "/3（复用本次票）", { err: e.message, wait });
-        if (wait) await sleep(wait);
-      }
-    }
-    // 实验（用户假设：Google 码在 30 秒窗口内可重复使用）：
-    // BUSY 后换一张新票、继续用同一个码，立刻再打；若返回 GOOGLE 错误则说明该码已被消费。
-    const busyRe = /BUSY|SETTLING|QUOTA/i;
-    const codeWindow = Math.floor(now() / 1000 / 30);
-    let fast = 0;
-    while (j.code !== 0 && busyRe.test(String(j.message || "")) && fast < (CFG.fastRetryOnBusy || 0)) {
-      if (Math.floor(now() / 1000 / 30) !== codeWindow) {
-        log("窗口已换，本次快速重试作废");
-        break;
-      }
-      fast++;
-      // 额度类错误等久一点（池子要时间刷新），BUSY 类立即重打
-      await sleep(/QUOTA/i.test(String(j.message || "")) ? 1200 : 350);
-      let t2 = null;
-      try { t2 = await getToken({ force: true }); } catch (e) { log("快速重试取票失败", { err: e.message }); break; }
-      if (!t2 || !t2.token) break;
-      if (Math.floor(now() / 1000 / 30) !== codeWindow) { log("取票耗时跨窗，放弃本次快速重试"); break; }
-      body.turnstile_token = t2.token;
-      try {
-        j = await api("/gs/sell/submit", body);
-      } catch (e) {
-        log("快速重试网络异常", { n: fast, err: e.message });
-        break;
-      }
-      log("快速重试#" + fast + "（新票 + 同一个码）", { code: j.code, message: j.message });
-      if (/GOOGLE/i.test(String(j.message || ""))) {
-        log("→ 结论：该码在窗口内不可重复使用");
-        break;
-      }
-      if (/TURNSTILE/i.test(String(j.message || ""))) {
-        log("→ 结论：新票被判失效，快速重试无效");
-        break;
+        const elapsed = Date.now() - tSub;
+        // 仅当连接在 1.5s 内快速失败（请求大概率未送达服务端）时，才复用原票快速重发
+        if (elapsed < 1500 && netTries < 2) {
+          netTries++;
+          const wait = netTries === 1 ? 150 : 350;
+          log("连接瞬断（" + elapsed + "ms），快速重发 " + netTries + "/2", { err: e.message });
+          if (!(await sleep(wait, isStale))) throw new Error("已停止");
+          continue;
+        }
+        // 慢超时/长耗时断连（请求可能已在服务端处理）：先查挂卖列表确认是否已成交，防止重复或漏报
+        log("提交响应异常（耗时 " + elapsed + "ms），核查是否已在服务端建单…", { err: e.message });
+        try {
+          const active = await fetchPendingOrders();
+          const hit = active.find(x => x.member && Number(x.member.pin) === pin);
+          if (hit) {
+            log("✅ 核查确认服务端已建单成功 " + pin, { order: hit.sell_order_id || hit.id || null, status: hit.status });
+            return { ok: true, pin, amount, code: 0, message: "CONFIRMED_BY_LIST", data: hit };
+          }
+        } catch (ce) {
+          log("核查挂卖列表失败", { err: ce.message });
+        }
+        return { ok: false, pin, amount, code: -1, message: "NETWORK_ERROR: " + e.message, data: null };
       }
     }
 
@@ -363,285 +599,354 @@
     return { ok, pin, amount, code: j.code, message: j.message, data: j.data || null };
   };
 
+  const stopRun = () => {
+    window.__gsGen = (window.__gsGen || 0) + 1;
+    S.phase = "stopped";
+    S.running = false;
+    S.target = 0;
+    log("已请求停止");
+    UI.renderStatus();
+  };
+
   const run = async () => {
     if (S.running) return "已在运行";
     if (!readToken()) { log("未登录，终止"); return "no-token"; }
-    if (!CFG.totpSecret) { log("请先填 TOTP 种子"); return "no-secret"; }
+    if (!cleanBase32(CFG.totpSecret)) { log("请先填 TOTP 种子"); return "no-secret"; }
     if (!CFG.words || CFG.words.length !== 12) { log("请先在面板填 12 个助记词（只存本机）"); return "no-words"; }
-    // Turnstile 只在「安全确认」这一步加载；不在该页就明确提示，别等到取票时才报错
-    if (!window.turnstile || !document.querySelector('[name="cf-turnstile-response"]')) {
+    if (!window.turnstile || !tokenInput()) {
       log("当前页面没有 Turnstile 组件：请先在挂卖流程走到「安全确认」页（步骤 3/3）再点开始");
       S.phase = "need-security-step";
       return "no-widget";
     }
     if (document.hidden) { log("页面在后台：请先把浏览器窗口切到前台再点开始"); return "need-visible"; }
+
     S.running = true;
     S.phase = "running";
-    // 换代锁：任何一次新的运行/停止都会让旧循环立刻失效，避免两条循环抢票
     const gen = (window.__gsGen = (window.__gsGen || 0) + 1);
     const stale = () => window.__gsGen !== gen;
     const results = [];
     S.last = results;
+
+    const baseTitle = document.title;
+    let tick = null;
+    let patrol = null;
+    let releaseLock = null;
+
+    // 申请 Web Lock 阻止浏览器休眠/冻结当前标签页
+    if (navigator.locks && typeof navigator.locks.request === "function") {
+      try {
+        navigator.locks.request("gsbot-active-run", () => new Promise((r) => { releaseLock = r; })).catch(() => {});
+      } catch (e) {}
+    }
+    const onBeforeUnload = (e) => {
+      if (!S.running) return;
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+
     try {
       log("引擎启动 v" + VERSION, { dryRun: CFG.dryRun, at: CFG.schedule ? CFG.at : "立即", pins: CFG.pins.length ? CFG.pins : "自动" });
 
       // 校时
-      try { await prepare(); log("校时 " + S.clockOffset + "ms"); } catch (e) { log("校时失败", { err: e.message }); }
+      try {
+        await prepare(6000);
+        const rttNote = Number.isFinite(S.bestRtt) ? ("（RTT " + S.bestRtt + "ms）") : "（服务端未暴露 Date 头，沿用本机时钟）";
+        log("校时完成，偏移 " + S.clockOffset + "ms" + rttNote);
+      }
+      catch (e) { log("校时失败", { err: e.message }); }
+      if (stale()) return "superseded";
 
-      let warmToken = null, warmAt = 0, prep = null, cands = null, target = 0, ready = null;
+      let warmTok = null, prep = null, cands = null, target = 0, ready = null, skipSet = new Set();
+
+      // 全程巡检可见性与 Turnstile 组件是否仍在 DOM 中（防 SPA 切换冲掉组件而浑然不知）
+      let lastWarn = 0;
+      patrol = setInterval(() => {
+        if (stale()) return;
+        const noWidget = !tokenInput();
+        if (document.hidden || noWidget) {
+          const tag = document.hidden ? "⚠️ 页面在后台 " : "⚠️ 离开安全确认页 ";
+          if (document.title.indexOf("⚠️") !== 0) document.title = tag + baseTitle;
+          if (Date.now() - lastWarn > 20000) {
+            lastWarn = Date.now();
+            beep(660, 180);
+            log(document.hidden
+              ? "⚠️ 页面在后台：Turnstile 不会出票且定时器易漂移，请切回最前"
+              : "⚠️ 页面上找不到 Turnstile 组件：请确认未离开「安全确认」页");
+          }
+        } else if (document.title !== baseTitle) {
+          document.title = baseTitle;
+          log("页面状态已恢复正常");
+        }
+      }, 2000);
 
       if (CFG.schedule) {
+        S.phase = "waiting";
         target = targetTime();
         S.target = target;
-        const tick = setInterval(() => UI.renderStatus(), 1000);
+        tick = setInterval(() => UI.renderStatus(), 1000);
         log("目标时间 " + new Date(target).toLocaleString("zh-CN"), {});
 
-        // 开卖前巡检：页面一旦被遮住/切走立刻提醒，别等到 0 点才发现
-        const baseTitle = document.title;
-        let lastWarn = 0;
-        const patrol = setInterval(() => {
-          if (document.hidden) {
-            if (document.title.indexOf("⚠️") !== 0) document.title = "⚠️ 页面在后台 " + baseTitle;
-            if (Date.now() - lastWarn > 20000) {
-              lastWarn = Date.now();
-              log("⚠️ 页面在后台：Turnstile 不会出票，请把这个窗口切到最前（标题已变红字提示）");
-            }
-          } else if (document.title !== baseTitle) {
-            document.title = baseTitle;
-            log("页面已回到前台，恢复正常");
-          }
-        }, 2000);
+        if (!(await sleepUntil(target - Math.max(5, CFG.prewarmSec) * 1000, stale))) return "superseded";
 
-        await sleepUntil(target - Math.max(2, CFG.prewarmSec) * 1000);
-        clearInterval(patrol);
-        if (document.title !== baseTitle) document.title = baseTitle;
-
-        // 预热前自检：可见性 / 票槽 / 基础配置
+        S.phase = "prewarm";
         log("开卖前自检", {
           hidden: document.hidden,
-          tokenInput: !!document.querySelector('[name="cf-turnstile-response"]'),
+          tokenInput: !!tokenInput(),
           words: (CFG.words || []).length,
-          secretLen: String(CFG.totpSecret || "").length,
+          secretLen: cleanBase32(CFG.totpSecret).length,
           pins: CFG.pins
         });
         if (document.hidden) log("⚠️ 自检未通过：页面在后台，预热会一直等到你切回前台");
 
         log("开始预热");
         try {
-          // 取票与 prepare 并行，省掉约 1 秒串行等待
           const tPre = Date.now();
-          const [tsR, pR] = await Promise.allSettled([
-            getToken({ force: true, timeoutMs: 90000 }),
-            prepare()
+          const [tsR, pR, skR] = await Promise.allSettled([
+            getToken({ force: true, timeoutMs: 90000, isStale: stale }),
+            prepare(8000),
+            pendingPins()
           ]);
+          if (stale()) return "superseded";
           const ts = tsR.status === "fulfilled" ? tsR.value : null;
           const p0 = pR.status === "fulfilled" ? pR.value : null;
-          if (!ts || !p0) throw new Error((tsR.reason && tsR.reason.message) || (pR.reason && pR.reason.message) || "预热失败");
-          warmToken = ts.token;
-          warmAt = Date.now();
-          log("token 就绪", { ms: ts.ms, len: ts.token.length, totalMs: Date.now() - tPre });
+          skipSet = skR.status === "fulfilled" ? skR.value : new Set();
+          if (ts && ts.token) {
+            warmTok = { token: ts.token, at: Date.now(), ms: ts.ms };
+            log("token 就绪", { ms: ts.ms, len: ts.token.length, totalMs: Date.now() - tPre });
+          }
+          if (!ts || !p0) {
+            throw new Error((tsR.reason && tsR.reason.message) || (pR.reason && pR.reason.message) || "预热失败");
+          }
 
           const qq = applyQuota(p0);
-          const skip0 = await pendingPins();
-          const c0 = pickAccounts(p0, skip0).slice(0, Math.max(1, CFG.maxAccounts));
+          const c0 = pickAccounts(p0, skipSet).slice(0, Math.max(1, CFG.maxAccounts));
           if (p0.sellEnabled && c0.length) {
             ready = { prep: p0, q: qq, cands: c0 };
             log("预热就绪", {
               position: p0.position, price: p0.price, remainEP: qq.quotaN, maxQty: qq.qmax,
-              pins: c0.map(a => Number(a.member.pin)), skip: [...skip0], totalMs: Date.now() - tPre
+              pins: c0.map(a => Number(a.member.pin)), skip: [...skipSet], totalMs: Date.now() - tPre
             });
           } else {
-            log("预热未就绪（窗口未开或无可用账户），0 点后再探", { enabled: p0.sellEnabled, cands: c0.length });
+            log("预热参数未全就绪（窗口未开或无可用账户），临门/开窗再探", { enabled: p0.sellEnabled, cands: c0.length });
           }
         } catch (e) {
+          if (stale()) return "superseded";
           log("预热失败，开窗后重新取", { err: e.message });
         }
 
-        // 临门刷新：T-2s 再 prepare 一次，避免用 45 秒前的抽题挑战（可能导致“助记词错误”）
-        try {
-          await sleepUntil(target - 2000);
-          const pF = await prepare();
-          const qF = applyQuota(pF);
-          const skipF = await pendingPins();
-          const cF = pickAccounts(pF, skipF).slice(0, Math.max(1, CFG.maxAccounts));
-          if (pF.sellEnabled && cF.length) {
-            ready = { prep: pF, q: qF, cands: cF };
-            log("临门刷新", { position: pF.position, remainEP: qF.quotaN, maxQty: qF.qmax, pins: cF.map(a => Number(a.member.pin)) });
-          } else {
-            log("临门刷新未就绪，沿用预热参数", { enabled: pF.sellEnabled, cands: cF.length });
+        // 临门刷新：T-2s 只刷新一次 prepare（复用预热已查好的 skipSet，省一次请求），获取最新抽题序号
+        if (target - now() > 1200) {
+          if (!(await sleepUntil(target - 2000, stale))) return "superseded";
+          try {
+            const pF = await prepare(1600);
+            const qF = applyQuota(pF);
+            const cF = pickAccounts(pF, skipSet).slice(0, Math.max(1, CFG.maxAccounts));
+            if (pF.sellEnabled && cF.length) {
+              ready = { prep: pF, q: qF, cands: cF };
+              log("临门刷新", { position: pF.position, remainEP: qF.quotaN, maxQty: qF.qmax, pins: cF.map(a => Number(a.member.pin)) });
+            } else {
+              log("临门刷新未开放，沿用预热参数或到点轮询", { enabled: pF.sellEnabled, cands: cF.length });
+            }
+          } catch (e) {
+            log("临门刷新超时/失败，沿用预热参数", { err: e.message });
           }
-        } catch (e) {
-          log("临门刷新失败，沿用预热参数", { err: e.message });
         }
 
-        await sleepUntilTight(target - 150);
-        clearInterval(tick);
+        // 对齐服务端 00:00:00.020（跨过整点与 30s TOTP 换窗边界，消除提前 150ms 触发的 2s 换窗罚站）
+        if (!(await sleepUntilTight(target + 20, stale))) return "superseded";
+        if (tick) { clearInterval(tick); tick = null; }
+        S.target = 0;
         log("到达 " + CFG.at, { driftMs: Math.round(now() - target) });
       }
 
-      // ===== 快路径：不等额度，0 点直接开火；额度不够让服务端拒，再进窗口内重试 =====
-      let cachedPrep = null;
+      S.phase = "running";
+      let blindFirstShot = false;
       if (ready && ready.cands && ready.cands.length) {
         prep = ready.prep;
         const q = applyQuota(prep);
         cands = ready.cands;
-        cachedPrep = prep;
-        log("直接开火（不等额度）", {
-          driftMs: Math.round(now() - target),
+        blindFirstShot = true; // 定时快路径首发：不等额度、不拿旧额度截断，直接按账户全量开火
+        log("直接开火（首发全量，不等额度）", {
+          driftMs: target ? Math.round(now() - target) : 0,
           remainEP: q.quotaN, price: q.priceN, maxQty: q.qmax,
           position: prep.position,
           pins: cands.map(a => Number(a.member.pin))
         });
       } else {
-        // 开窗等待：开窗前 10 秒高频探（目标时刻的抖动），之后降到 1s
+        // 开窗等待：前 10 秒每 250ms 高频探测 sell_enabled，之后 1s
         const openStart = Date.now();
         const openDeadline = openStart + 120000;
         let tries = 0;
         while (true) {
-          if (stale()) { log("被新的运行/停止取代，退出"); return "superseded"; }
+          if (stale()) return "superseded";
           try {
-            prep = await prepare();
+            prep = await prepare(6000);
           } catch (e) {
-            log("prepare 失败（" + e.message + "），1.5s 后重试");
-            await sleep(1500);
+            log("prepare 失败（" + e.message + "），1.2s 后重试");
+            if (!(await sleep(1200, stale))) return "superseded";
             continue;
           }
           tries++;
           if (prep.sellEnabled) break;
           if (Date.now() > openDeadline) { log("120s 内窗口未开放，终止"); S.phase = "timeout"; return "timeout"; }
-          const gap = (Date.now() - openStart < 10000) ? 200 : 1000;
+          const gap = (Date.now() - openStart < 10000) ? 250 : 1000;
           if (tries % 15 === 1) log("窗口未开放，继续探…", { forbid: prep.forbid, gap });
-          await sleep(gap);
+          if (!(await sleep(gap, stale))) return "superseded";
         }
         log("窗口已开放", { position: prep.position, accounts: prep.accounts.length, price: prep.price });
 
-        // 额度换算（进入循环前先算一次，循环内每轮重算）
-        // 注意：池子可能到 00:00:58 才刷新，额度不足时先等，不要直接退出
-        const quotaDeadline = Date.now() + 900000;
-        const quotaStart = Date.now();
-        let q0 = applyQuota(prep);
-        let pErr = 0;
-        while (q0.qmax != null && q0.qmax < q0.minQty) {
-          if (stale()) { log("被新的运行/停止取代，退出"); return "superseded"; }
-          if (Date.now() > quotaDeadline) {
-            log("额度 15 分钟内未恢复（剩 " + q0.quotaN.toFixed(2) + " EP），停止");
-            S.phase = "quota-exhausted";
-            return "quota-exhausted";
-          }
-          log("额度不足（剩 " + q0.quotaN.toFixed(2) + " EP，需 ≥ " + (q0.minQty * q0.priceN).toFixed(2) + " EP），等池子刷新…");
-          // 900ms 起步：400ms 会触发服务端 COMMON_TOO_FREQUENT
-          await sleep(Date.now() - quotaStart < 120000 ? 900 : 2000);
-          try {
-            prep = await prepare();
-            pErr = 0;
-          } catch (e) {
-            pErr++;
-            const back = Math.min(15000, 1500 * pErr);
-            log("prepare 失败（" + e.message + "），退避 " + back + "ms 后继续");
-            await sleep(back);
-            continue;
-          }
-          q0 = applyQuota(prep);
-        }
-        log("额度换算", { remainEP: q0.quotaN, price: q0.priceN, maxQty: q0.qmax, minQty: q0.minQty });
+        // 等待额度池到位（同时后台备好首张票）
+        const poolRes = await waitForQuotaPool(prep, false, warmTok, stale);
+        if (poolRes.aborted) return "superseded";
+        if (poolRes.exhausted) { S.phase = "quota-exhausted"; return "quota-exhausted"; }
+        prep = poolRes.prep;
+        warmTok = poolRes.readyTok || warmTok;
+        log("额度换算", { remainEP: poolRes.q.quotaN, price: poolRes.q.priceN, maxQty: poolRes.q.qmax, minQty: poolRes.q.minQty });
 
-        const skip = await pendingPins();
-        if (skip.size) log("跳过已有未完成挂卖的账户", { pins: [...skip] });
-        cands = pickAccounts(prep, skip).slice(0, Math.max(1, CFG.maxAccounts));
+        if (!skipSet.size) skipSet = await pendingPins();
+        if (skipSet.size) log("跳过已有未完成挂卖的账户", { pins: [...skipSet] });
+        cands = pickAccounts(prep, skipSet).slice(0, Math.max(1, CFG.maxAccounts));
         if (!cands.length) { log("没有符合条件的账户"); S.phase = "no-account"; return "no-account"; }
         log("目标账户", { pins: cands.map(a => Number(a.member.pin)) });
       }
 
+      const FATAL = ["COMMON_UNAUTHENTICATED", "GS_SELL_MIN_QTY", "GS_SELL_ACCOUNT", "GS_SELL_AMOUNT", "GS_SELL_SON_ID", "GS_SELL_DISABLED"];
+      const maxPerWin = Math.max(1, Number(CFG.maxShotsPerWindow || 2));
+
       for (const acc of cands) {
         let tsFail = 0;
-        let pendingToken = null, tokenAt = 0;
+        let readyTok = warmTok;
+        warmTok = null;
+        let nextPrep = prep; // 首轮直接复用已拿到的 prep，后续若并行重拉过也可直接复用
+        const winTracker = { win: -1, shots: 0 };
+
         for (let attempt = 1; attempt <= Math.max(1, CFG.maxAttempts); attempt++) {
-          if (stale()) { log("被新的运行/停止取代，退出"); return "superseded"; }
+          if (stale()) return "superseded";
           try {
-            if (!(attempt === 1 && cachedPrep)) {
-              prep = await prepare(); // 每轮重取：抽题序号与剩余额度都会变
-              let qn = applyQuota(prep);
-              if (qn.qmax != null && qn.qmax < qn.minQty) {
-                // 额度还没刷新：等着，不要退出（第一发很可能就是被额度拒的）
-                log("额度不足（剩 " + qn.quotaN.toFixed(2) + " EP），等池子刷新…");
-                let waited = 0;
-                while (qn.qmax != null && qn.qmax < qn.minQty && waited < 900000) {
-                  if (stale()) { log("被新的运行/停止取代，退出"); return "superseded"; }
-                  await sleep(900);
-                  waited += 900;
-                  try { prep = await prepare(); } catch (e) { await sleep(1500); continue; }
-                  qn = applyQuota(prep);
-                }
-                if (qn.qmax != null && qn.qmax < qn.minQty) {
-                  log("额度 15 分钟未恢复（剩 " + qn.quotaN.toFixed(2) + " EP），停止");
-                  break;
-                }
-                log("额度已到位", { remainEP: qn.quotaN, maxQty: qn.qmax });
+            const isBlindFirst = (attempt === 1 && blindFirstShot);
+            if (!nextPrep) {
+              nextPrep = await prepare(6000);
+            }
+            let curPrep = nextPrep;
+            nextPrep = null;
+
+            if (!isBlindFirst) {
+              const qCheck = applyQuota(curPrep);
+              if (qCheck.qmax != null && qCheck.qmax < qCheck.minQty) {
+                // 额度尚未刷出（例如 0 点盲打第一枪被 QUOTA 拒后立刻进到这里）：马上每 900ms 蹲池子 + 并行备新票！
+                const waited = await waitForQuotaPool(curPrep, true, readyTok, stale);
+                if (waited.aborted) return "superseded";
+                if (waited.exhausted) { S.phase = "quota-exhausted"; break; }
+                curPrep = waited.prep;
+                readyTok = waited.readyTok || readyTok;
+                log("额度已到位，立即出击", { remainEP: waited.q.quotaN, maxQty: waited.q.qmax, hasWarmToken: !!(readyTok && readyTok.token) });
               }
             }
-            const r = await submitOne(prep, acc, attempt === 1 ? warmToken : pendingToken, attempt === 1 ? warmAt : tokenAt, attempt === 1);
-            pendingToken = null;
+
+            const r = await submitOne(curPrep, acc, readyTok, isBlindFirst, winTracker, stale);
+            readyTok = null;
             results.push(r);
             if (r.ok) break;
-            if (r.message === "GS_QUOTA_EXCEEDED") log("区间限额不足（" + attempt + "/" + CFG.maxAttempts + "），等下一个 30s 窗口");
-            if (r.message === "GS_SELL_TURNSTILE_FAILED") {
-              tsFail++;
-              log("Turnstile 被判失效，下轮强制换新票（" + tsFail + "/" + CFG.maxTurnstileRetry + "）");
-              if (tsFail >= (CFG.maxTurnstileRetry || 3)) { log("换票重试达到上限，停止该账户"); break; }
-            }
             if (CFG.dryRun) { S.phase = "dry-run"; return "dry-run"; }
-            // 终态错误：继续重试没有意义
-            const FATAL = ["COMMON_UNAUTHENTICATED", "GS_SELL_MIN_QTY", "GS_SELL_ACCOUNT", "GS_SELL_AMOUNT", "GS_SELL_SON_ID", "GS_SELL_DISABLED"];
-            if (r.message && FATAL.some(k => String(r.message).indexOf(k) === 0)) {
+
+            const msgStr = String(r.message || "");
+            if (FATAL.some(k => msgStr.indexOf(k) === 0) || /助记词|MNEMONIC/i.test(msgStr)) {
               log("终态错误，停止重试", { message: r.message });
               break;
             }
-            // 没有任何额外退避。关键判断：当前时间是否已经进入新的 30 秒码窗口
-            // —— 如果已经换窗（比如换票耗时跨窗），新窗口的码还没用过，应当立刻重打。
-            const curWin = Math.floor(now() / 1000 / 30);
-            const sameWin = (S.lastCodeWindow === curWin);
-            const gapLeft = Math.max(0, (CFG.minGapMs || 2500) - (now() - (S.lastSubmitAt || 0)));
-            const toWindow = Math.max(sameWin ? (30 - (Math.floor(now() / 1000) % 30) + 0.35) * 1000 : 0, gapLeft);
-            if (attempt < CFG.maxAttempts) {
+            if (msgStr === "GS_SELL_TURNSTILE_FAILED") {
+              tsFail++;
+              log("Turnstile 被判失效，强制换新票重试（" + tsFail + "/" + CFG.maxTurnstileRetry + "）");
+              if (tsFail >= (CFG.maxTurnstileRetry || 3)) { log("换票重试达到上限，停止该账户"); break; }
+            }
+            if (attempt >= CFG.maxAttempts) break;
+
+            // 兜底：若服务端明确报 Google 码错误（极端跨窗或时钟偏移），重新校时并等下一 30s 窗口
+            if (/GOOGLE/i.test(msgStr)) {
+              const waitNext = otpRemainMs() + 120;
+              log("Google 码被拒，重新校时并等下一窗口 " + (waitNext / 1000).toFixed(1) + "s");
+              const pf = getToken({ force: true, isStale: stale }).catch(() => null);
+              if (!(await sleep(waitNext, stale))) return "superseded";
+              const tok = await pf;
+              if (tok && tok.token) readyTok = { token: tok.token, at: Date.now(), ms: tok.ms };
+              continue;
+            }
+
+            // 若因 QUOTA 被拒：不干等 30s 窗口！直接进入下一轮开头查最新 prepare（池子未刷则每 900ms 蹲，池子已刷但小于全量则按上限补刀）
+            if (/QUOTA/i.test(msgStr)) {
+              log("触发限额（" + attempt + "/" + CFG.maxAttempts + "），立即核查最新额度池…");
+              continue;
+            }
+
+            // BUSY / SETTLING / 网络异常：Google 码在 30s 窗口内可重复使用！
+            // 若当前 30s 窗口还未打满 maxPerWin（默认 2 发），并行换新票 + 刷 prepare 后同窗直接补刀；
+            // 若当前窗口已打满 2 发，则并行预取新票等到下一 30s 窗口一开即发，避免连续高频 reset 把 Turnstile 打成人工勾选。
+            const curW = otpWin();
+            const canShootSameWin = (winTracker.win !== curW) || (winTracker.shots < maxPerWin);
+            if (canShootSameWin && otpRemainMs() >= 4500) {
+              log("同窗口补刀准备（并行换新票 + 刷新抽题序号）…", { lastError: r.message });
+              const tPf = Date.now();
+              const [tokR, pR] = await Promise.allSettled([
+                getToken({ force: true, isStale: stale }),
+                prepare(6000)
+              ]);
+              if (stale()) return "superseded";
+              if (tokR.status === "fulfilled" && tokR.value && tokR.value.token) {
+                readyTok = { token: tokR.value.token, at: Date.now(), ms: tokR.value.ms };
+              }
+              if (pR.status === "fulfilled" && pR.value) {
+                nextPrep = pR.value;
+              }
+              log("补刀就绪", { ms: Date.now() - tPf, hasToken: !!readyTok, hasPrep: !!nextPrep });
+            } else {
+              const toWindow = Math.max((winTracker.win === curW ? otpRemainMs() + 80 : 0), (CFG.minGapMs || 2500) - (now() - S.lastSubmitAt));
               if (toWindow > 0) {
-                log("等下一个窗口 " + (toWindow / 1000).toFixed(1) + "s", { lastError: r.message });
-                // 等待的同时并行预取下一张票，窗口一到就能直接发
-                const tPrefetch = Date.now();
-                const prefetch = getToken({ force: true }).catch(() => null);
-                await sleep(toWindow);
-                const pre = await prefetch;
+                log("本窗口已打满，等下一窗口 " + (toWindow / 1000).toFixed(1) + "s（并行预取新票）", { lastError: r.message });
+                const tPf = Date.now();
+                const pf = getToken({ force: true, isStale: stale }).catch(() => null);
+                if (!(await sleep(toWindow, stale))) return "superseded";
+                const pre = await pf;
                 if (pre && pre.token) {
-                  pendingToken = pre.token; tokenAt = Date.now();
-                  log("预取票就绪", { ms: Date.now() - tPrefetch, len: pre.token.length });
+                  readyTok = { token: pre.token, at: Date.now(), ms: pre.ms };
+                  log("预取票就绪", { ms: Date.now() - tPf, len: pre.token.length });
                 } else {
-                  log("预取票失败，下一发现场取", { ms: Date.now() - tPrefetch });
+                  log("预取票失败，下一发现场取", { ms: Date.now() - tPf });
                 }
-              } else {
-                log("已进入新的码窗口，立刻重打", { lastError: r.message });
-                await sleep(120);
               }
             }
           } catch (e) {
+            if (stale()) return "superseded";
             log("异常", { pin: Number(acc.member.pin), attempt, err: e.message });
             results.push({ ok: false, pin: Number(acc.member.pin), err: e.message });
             if (CFG.dryRun) { S.phase = "dry-run"; return "dry-run"; }
-            await sleep(CFG.retryDelayMs);
+            if (!(await sleep(CFG.retryDelayMs, stale))) return "superseded";
           }
         }
+        if (CFG.dryRun || S.phase === "quota-exhausted") break;
         if (CFG.stopOnFirstSuccess && results.some(x => x.ok && !x.dryRun)) break;
         const lastRes = results[results.length - 1];
         if (lastRes && !lastRes.ok) log("账户 " + Number(acc.member.pin) + " 未成功", { message: lastRes.message || lastRes.err || null });
       }
-      S.phase = "done";
+      if (S.phase !== "quota-exhausted" && S.phase !== "dry-run") S.phase = "done";
       log("引擎结束", { ok: results.filter(x => x.ok).length, total: results.length });
-      return "done";
+      return S.phase;
     } catch (e) {
+      if (stale()) return "superseded";
       S.phase = "error";
       log("引擎异常：" + e.message);
       return "error";
     } finally {
-      S.running = false;
-      UI.renderStatus();
+      if (tick) clearInterval(tick);
+      if (patrol) clearInterval(patrol);
+      if (document.title !== baseTitle) document.title = baseTitle;
+      if (releaseLock) releaseLock();
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      if (window.__gsGen === gen) {
+        S.running = false;
+        S.target = 0;
+        UI.renderStatus();
+      }
     }
   };
 
@@ -663,17 +968,18 @@
   border-radius:12px 12px 0 0;cursor:move;user-select:none}
 #gsbot-head b{font-size:12.5px;flex:1}
 #gsbot-head span{opacity:.85;font-size:11px}
-#gsbot-body{padding:10px 12px 12px;max-height:70vh;overflow:auto}
+#gsbot-body{padding:10px 12px 12px;max-height:72vh;overflow:auto}
 #gsbot-status{padding:6px 8px;border-radius:8px;background:#f5f3ff;font-size:11.5px;margin-bottom:8px;
   white-space:pre-wrap;word-break:break-all}
 .gsbot-row{display:flex;align-items:center;gap:6px;margin:6px 0}
 .gsbot-row label{flex:0 0 72px;color:#666;font-size:11.5px}
 .gsbot-row input,.gsbot-row select{flex:1;min-width:0;padding:4px 6px;border:1px solid #ddd;border-radius:6px;
   font-size:11.5px;background:#fff;color:#222}
-#gsbot-accs{max-height:132px;overflow:auto;border:1px solid #eee;border-radius:8px;padding:6px;margin:6px 0}
+#gsbot-accs{max-height:136px;overflow:auto;border:1px solid #eee;border-radius:8px;padding:6px;margin:6px 0}
 #gsbot-accs label{display:flex;gap:6px;align-items:center;padding:2px 0;font-size:11.5px;cursor:pointer}
+#gsbot-accs label.muted{opacity:.5}
 #gsbot-accs small{color:#888}
-#gsbot-log{height:96px;overflow:auto;background:#111;color:#9be3a1;border-radius:8px;padding:6px;
+#gsbot-log{height:100px;overflow:auto;background:#111;color:#9be3a1;border-radius:8px;padding:6px;
   font:11px/1.45 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all}
 .gsbot-btns{display:flex;gap:6px;margin-top:8px}
 .gsbot-btns button{flex:1;padding:7px 0;border:0;border-radius:8px;font-size:12px;cursor:pointer;background:#eee;color:#333}
@@ -693,13 +999,11 @@
     <input id="gsbot-fixed" style="flex:0 0 78px" placeholder="数量"></div>
   <div class="gsbot-row"><label>模式</label>
     <select id="gsbot-dry"><option value="1">模拟（不提交）</option><option value="0">真实提交</option></select></div>
-  <div class="gsbot-row"><label>成功后继续</label>
-    <select id="gsbot-cont"><option value="0">停</option><option value="1">挂下一个</option></select></div>
-  <div class="gsbot-row"><label>重试次数</label><input id="gsbot-attempts" title="限额场景最多重试多少次（每次约 5 秒）"></div>
+  <div class="gsbot-row"><label>重试次数</label><input id="gsbot-attempts" title="最大总提交尝试发数（默认 30）"></div>
   <div class="gsbot-row"><label>TOTP 种子</label><input id="gsbot-secret" type="password" placeholder="base32，只存本机"></div>
   <div class="gsbot-row"><label>助记词</label><input id="gsbot-words" placeholder="12 个词，空格分隔（只存本机）"></div>
   <div class="gsbot-btns"><button id="gsbot-load">拉取账户</button><button id="gsbot-fix">修复人机验证</button></div>
-  <div id="gsbot-accs"><small style="color:#999">点“拉取账户”加载列表</small></div>
+  <div id="gsbot-accs"><small style="color:#999">点“拉取账户”加载列表（不勾则自动选最大可用子号）</small></div>
   <div id="gsbot-log"></div>
   <div class="gsbot-btns">
     <button id="gsbot-start" class="primary">开始</button>
@@ -718,7 +1022,6 @@
       box.querySelector("#gsbot-amt").value = CFG.amountMode;
       box.querySelector("#gsbot-fixed").value = CFG.fixedAmount;
       box.querySelector("#gsbot-dry").value = CFG.dryRun ? "1" : "0";
-      box.querySelector("#gsbot-cont").value = CFG.stopOnFirstSuccess ? "0" : "1";
       box.querySelector("#gsbot-attempts").value = CFG.maxAttempts;
       box.querySelector("#gsbot-secret").value = CFG.totpSecret || "";
       box.querySelector("#gsbot-words").value = (CFG.words || []).join(" ");
@@ -732,12 +1035,7 @@
         else log("页面没有“重新验证”入口，请手动刷新该页");
       };
       box.querySelector("#gsbot-start").onclick = () => this.start();
-      box.querySelector("#gsbot-stop").onclick = () => {
-        window.__gsGen = (window.__gsGen || 0) + 1;   // 让正在跑的循环立刻失效
-        S.phase = "stopped"; S.running = false;
-        log("已请求停止（当前请求可能仍在途）");
-        this.renderStatus();
-      };
+      box.querySelector("#gsbot-stop").onclick = () => stopRun();
       this.makeDraggable(box, box.querySelector("#gsbot-head"));
       this.renderStatus();
       this.renderLog();
@@ -767,8 +1065,8 @@
       CFG.amountMode = box.querySelector("#gsbot-amt").value;
       CFG.fixedAmount = Number(box.querySelector("#gsbot-fixed").value || 0);
       CFG.dryRun = box.querySelector("#gsbot-dry").value === "1";
-      CFG.stopOnFirstSuccess = box.querySelector("#gsbot-cont").value === "0";
-      CFG.totpSecret = box.querySelector("#gsbot-secret").value.trim();
+      CFG.stopOnFirstSuccess = true;
+      CFG.totpSecret = cleanBase32(box.querySelector("#gsbot-secret").value);
       const ws = box.querySelector("#gsbot-words").value.trim().split(/[\s,，]+/).filter(Boolean);
       if (ws.length === 12) {
         CFG.words = ws;
@@ -776,52 +1074,71 @@
       }
       const att = Number(box.querySelector("#gsbot-attempts").value || 0);
       if (att > 0) CFG.maxAttempts = Math.min(500, Math.floor(att));
-      const pins = [...this.accBox.querySelectorAll("input[type=checkbox]:checked")].map(x => Number(x.value));
-      if (pins.length) {
+      const checkboxes = [...this.accBox.querySelectorAll("input[type=checkbox]")];
+      if (checkboxes.length) {
+        const pins = checkboxes.filter(x => x.checked).map(x => Number(x.value));
         CFG.pins = pins;
-        CFG.maxAccounts = 1;   // 平台每天只允许挂一个子账户，多勾无意义
-        if (pins.length > 1) log("已勾选 " + pins.length + " 个账户，但平台每天只允许卖一个子账户，只会用第一个：" + pins[0]);
+        CFG.maxAccounts = 1; // 平台每天只允许挂一个子账户
+        if (pins.length > 1) log("已勾选 " + pins.length + " 个账户，平台每天限卖一个子账户，将只处理第一个：" + pins[0]);
       }
       saveCfg(CFG);
     },
 
+    setNotice(msg, isError) {
+      this.accBox.textContent = "";
+      const sm = document.createElement("small");
+      if (isError) sm.style.color = "#c62828";
+      sm.textContent = msg;
+      this.accBox.appendChild(sm);
+    },
+
     async loadAccounts() {
       this.collect();
-      // 助记词 / TOTP 种子格式校验：填错就在这里拦住，不要等到 0 点提交才发现
       const ws = (CFG.words || []);
       const badW = ws.map((w, i) => ({ i: i + 1, w })).filter(x => !/^\d{2,6}$/.test(String(x.w)));
       const problems = [];
       if (ws.length !== 12) problems.push("助记词需要 12 个，当前 " + ws.length + " 个");
       if (badW.length) problems.push("助记词格式异常：" + badW.map(b => "第" + b.i + "个(" + b.w + ")").join("、"));
-      if (!/^[A-Z2-7]{16,64}$/.test(String(CFG.totpSecret || "").toUpperCase())) problems.push("TOTP 种子应为 16–64 位 base32");
+      if (!/^[A-Z2-7]{16,64}$/.test(cleanBase32(CFG.totpSecret))) problems.push("TOTP 种子应为 16–64 位 base32");
       if (problems.length) {
-        this.accBox.innerHTML = "<small style='color:#c62828'>" + problems.join("；") + "</small>";
+        this.setNotice(problems.join("；"), true);
         log("配置校验未通过：" + problems.join("；"));
         return;
       }
-      log("配置校验通过", { words: ws.length, secretLen: String(CFG.totpSecret).length });
-      this.accBox.innerHTML = "<small>加载中…</small>";
+      log("配置校验通过", { words: ws.length, secretLen: cleanBase32(CFG.totpSecret).length });
+      this.setNotice("加载中…", false);
       try {
-        const prep = await prepare();
+        const prep = await prepare(8000);
+        const q = applyQuota(prep);
         S.accounts = prep.accounts || [];
-        this.accBox.innerHTML = "";
-        if (!S.accounts.length) { this.accBox.innerHTML = "<small>没有账户</small>"; return; }
+        this.accBox.textContent = "";
+        if (!S.accounts.length) { this.setNotice("没有账户", false); return; }
+
+        // 保持与网站页面一致的原始顺序，仅对余额不足或主号置灰提示
         for (const a of S.accounts) {
           const pin = Number(a.member.pin);
+          const avail = Math.floor(Number(a.available_gs || 0));
+          const isMain = a.member.kind === "ACCOUNT_KIND_MAIN";
           const lab = document.createElement("label");
+          if (avail < q.minQty || isMain) lab.className = "muted";
           const cb = document.createElement("input");
-          cb.type = "checkbox"; cb.value = pin;
+          cb.type = "checkbox";
+          cb.value = String(pin);
           cb.checked = CFG.pins.length ? CFG.pins.includes(pin) : false;
+          cb.onchange = () => this.collect();
           lab.appendChild(cb);
           const span = document.createElement("span");
-          span.innerHTML = `${pin} · ${a.member.username} <small>可用 ${a.available_gs}</small>`;
+          span.textContent = pin + " · " + (a.member.username || "") + (isMain ? " [主]" : "") + " ";
+          const sm = document.createElement("small");
+          sm.textContent = "可用 " + avail;
+          span.appendChild(sm);
           lab.appendChild(span);
           this.accBox.appendChild(lab);
         }
-        log("账户已加载", { count: S.accounts.length, position: prep.position, open: prep.sellEnabled });
+        log("账户已加载", { count: S.accounts.length, position: prep.position, open: prep.sellEnabled, remainEP: q.quotaN });
         this.renderStatus();
       } catch (e) {
-        this.accBox.innerHTML = "<small style='color:#c62828'>" + e.message + "</small>";
+        this.setNotice(e.message, true);
       }
     },
 
@@ -840,11 +1157,16 @@
       const cd = remain > 0
         ? "\n倒计时：" + Math.floor(remain / 3600000) + ":" + pad(Math.floor(remain / 60000) % 60) + ":" + pad(Math.floor(remain / 1000) % 60)
         : "";
+      const hasWidget = !!tokenInput();
+      const pageState = document.hidden
+        ? "后台 ⚠️ 必须切到前台"
+        : (hasWidget ? "前台 + 安全确认页 ✓" : "前台（未在安全确认页 ⚠️）");
+      const pinDesc = CFG.pins.length ? String(CFG.pins[0]) : "自动最大子号";
       this.statusEl.textContent =
         "阶段：" + S.phase + (S.running ? "（运行中）" : "") +
-        "\n页面：" + (document.hidden ? "后台 ⚠️ 必须切到前台" : "前台 ✓") +
-        "\n模式：" + (CFG.dryRun ? "模拟" : "真实") + " / " + (CFG.schedule ? "定时 " + CFG.at : "立即") + cd +
-        "\n时钟偏差：" + S.clockOffset + "ms" +
+        "\n页面：" + pageState +
+        "\n目标：" + pinDesc + " / " + (CFG.dryRun ? "模拟" : "真实") + " / " + (CFG.schedule ? "定时 " + CFG.at : "立即") + cd +
+        "\n时钟偏差：" + S.clockOffset + "ms | 码窗剩余：" + otpRemain() + "s" +
         "\n结果：成功 " + ok + (dryOk ? " / 模拟通过 " + dryOk : "") + " / 失败 " + fail;
     },
 
@@ -868,32 +1190,9 @@
   // 供 Console 调用
   window.GSBot = {
     version: VERSION, cfg: CFG, state: S, run, prepare, getToken, totp,
-    stop: () => { stop(); return "stopped"; },
+    stop: () => { stopRun(); return "stopped"; },
     logs: () => (S.log || []).slice(-50).map(r => r.t + " " + r.msg),
     diskLogs: () => { try { return JSON.parse(localStorage.getItem("gsbot:log") || "[]").slice(-80); } catch (e) { return []; } },
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
