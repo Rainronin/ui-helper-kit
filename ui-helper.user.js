@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.16
+// @version      1.1.17
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -23,7 +23,7 @@
   const TOKEN_KEY = "xinghe-auth-token-v1";
   const STORE_KEY = "gsbot:cfg:v1";
   const LOG_LIMIT = 300;
-  const VERSION = "1.1.16";
+  const VERSION = "1.1.17";
 
   /* ================= 配置 ================= */
   const DEFAULT_CFG = {
@@ -224,10 +224,10 @@
   const amountFor = (acc, full) => {
     const avail = Math.floor(Number(acc.available_gs || 0));
     let a = CFG.amountMode === "fixed" ? Math.min(avail, Math.floor(CFG.fixedAmount || 0)) : avail;
-    if (S.quotaMax != null && S.quotaMax < a) {
-      // 只有「额度算出来比账户总额少」时才受限：
-      // 首发按额度上限全量打，重试留 5% 余量吸收缩水；额度足够时完全不打折
-      const factor = full ? 1 : (CFG.quotaBuffer || 0.95);
+    // 首发（full=true）完全不受额度限制：按账户全量打出去，让服务端判额度
+    // 重试时才按额度上限并留 5% 余量
+    if (!full && S.quotaMax != null && S.quotaMax < a) {
+      const factor = CFG.quotaBuffer || 0.95;
       a = Math.min(S.quotaMax, Math.max(100, Math.floor(S.quotaMax * factor)));
     }
     return a;
@@ -271,6 +271,7 @@
   const submitOne = async (prep, acc, warmToken, warmAt, fullAmount) => {
     const pin = Number(acc.member.pin);
     const amount = amountFor(acc, fullAmount);
+    if (amount < 100) throw new Error("可卖数量不足 100 GS（当前 " + amount + "）");
     const position = prep.position;
     if (!position) throw new Error("服务端没有下发抽题序号");
     const word = CFG.words[position - 1];
@@ -873,6 +874,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
