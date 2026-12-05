@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.15
+// @version      1.1.16
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -23,7 +23,7 @@
   const TOKEN_KEY = "xinghe-auth-token-v1";
   const STORE_KEY = "gsbot:cfg:v1";
   const LOG_LIMIT = 300;
-  const VERSION = "1.1.15";
+  const VERSION = "1.1.16";
 
   /* ================= 配置 ================= */
   const DEFAULT_CFG = {
@@ -33,12 +33,13 @@
     schedule: true,      // 是否定时
     at: "00:00:00",      // 目标时间
     prewarmSec: 90,      // 提前多少秒预热 token（留足人工勾选人机验证的时间）
+    minGapMs: 2500,      // 两次提交之间的最小间隔，避免高频触发人机验证
     dryRun: true,        // 模拟运行：停在提交前
     stopOnFirstSuccess: true,
     maxAccounts: 1,
     maxAttempts: 30,     // 限额场景最多重试次数（30 次 × 1s ≈ 30s 的抢单窗口）
     quotaBuffer: 0.95,   // 额度缓冲：用 95% 额度吸收小幅缩水；只影响这一次，不会无限留尾
-    fastRetryOnBusy: 2,  // BUSY 后立即用同票同码重试次数（0=关闭）。用于验证 BUSY 是否消费票/码
+    fastRetryOnBusy: 1,  // BUSY 后窗口内重试次数（1=只补一刀；太多会把人机验证打成人工模式）
     retryDelayMs: 1000,
     maxTurnstileRetry: 3, // token 被判失效时最多重试几次（每次要换新票，频繁换票会触发人工验证）
     words: [],               // 12 词助记词：不写进脚本，按机器本地录入（localStorage: gsbot:words）
@@ -57,7 +58,7 @@
     const w = JSON.parse(localStorage.getItem("gsbot:words") || "[]");
     if (Array.isArray(w) && w.length === 12) CFG.words = w;
   } catch (e) {}
-  const S = { running: false, phase: "idle", log: [], clockOffset: 0, last: null, accounts: [], target: 0, quotaMax: null };
+  const S = { running: false, phase: "idle", log: [], clockOffset: 0, last: null, accounts: [], target: 0, quotaMax: null, lastCodeWindow: 0, lastSubmitAt: 0 };
   const now = () => Date.now() + S.clockOffset;
 
   /* ================= 工具 ================= */
@@ -287,6 +288,8 @@
 
     if (otpRemain() < 4) { log("临近换窗，等 " + (otpRemain() + 1) + "s"); await sleep((otpRemain() + 1) * 1000); }
     const code = await totp();
+    S.lastSubmitAt = now();
+    S.lastCodeWindow = Math.floor(now() / 1000 / 30);
 
     const body = {
       amount: String(amount),
@@ -556,10 +559,23 @@
           try {
             if (!(attempt === 1 && cachedPrep)) {
               prep = await prepare(); // 每轮重取：抽题序号与剩余额度都会变
-              const qn = applyQuota(prep);
+              let qn = applyQuota(prep);
               if (qn.qmax != null && qn.qmax < qn.minQty) {
-                log("额度已用尽（剩 " + qn.quotaN.toFixed(2) + " EP，不够 " + qn.minQty + " GS），停止");
-                break;
+                // 额度还没刷新：等着，不要退出（第一发很可能就是被额度拒的）
+                log("额度不足（剩 " + qn.quotaN.toFixed(2) + " EP），等池子刷新…");
+                let waited = 0;
+                while (qn.qmax != null && qn.qmax < qn.minQty && waited < 900000) {
+                  if (stale()) { log("被新的运行/停止取代，退出"); return "superseded"; }
+                  await sleep(900);
+                  waited += 900;
+                  try { prep = await prepare(); } catch (e) { await sleep(1500); continue; }
+                  qn = applyQuota(prep);
+                }
+                if (qn.qmax != null && qn.qmax < qn.minQty) {
+                  log("额度 15 分钟未恢复（剩 " + qn.quotaN.toFixed(2) + " EP），停止");
+                  break;
+                }
+                log("额度已到位", { remainEP: qn.quotaN, maxQty: qn.qmax });
               }
             }
             const r = await submitOne(prep, acc, attempt === 1 ? warmToken : pendingToken, attempt === 1 ? warmAt : tokenAt, attempt === 1);
@@ -579,21 +595,29 @@
               log("终态错误，停止重试", { message: r.message });
               break;
             }
-            // 没有任何额外退避：Google 码与 Turnstile 票都是一次性，
-            // 真正节流的是 30 秒窗口本身。这里只做“对齐到下一个窗口”。
-            const toWindow = (30 - (Math.floor(now() / 1000) % 30) + 0.35) * 1000;
-            log("等下一个窗口 " + (toWindow / 1000).toFixed(1) + "s", { lastError: r.message });
+            // 没有任何额外退避。关键判断：当前时间是否已经进入新的 30 秒码窗口
+            // —— 如果已经换窗（比如换票耗时跨窗），新窗口的码还没用过，应当立刻重打。
+            const curWin = Math.floor(now() / 1000 / 30);
+            const sameWin = (S.lastCodeWindow === curWin);
+            const gapLeft = Math.max(0, (CFG.minGapMs || 2500) - (now() - (S.lastSubmitAt || 0)));
+            const toWindow = Math.max(sameWin ? (30 - (Math.floor(now() / 1000) % 30) + 0.35) * 1000 : 0, gapLeft);
             if (attempt < CFG.maxAttempts) {
-              // 等待的同时并行预取下一张票，窗口一到就能直接发
-              const tPrefetch = Date.now();
-              const prefetch = getToken({ force: true }).catch(() => null);
-              await sleep(toWindow);
-              const pre = await prefetch;
-              if (pre && pre.token) {
-                pendingToken = pre.token; tokenAt = Date.now();
-                log("预取票就绪", { ms: Date.now() - tPrefetch, len: pre.token.length });
+              if (toWindow > 0) {
+                log("等下一个窗口 " + (toWindow / 1000).toFixed(1) + "s", { lastError: r.message });
+                // 等待的同时并行预取下一张票，窗口一到就能直接发
+                const tPrefetch = Date.now();
+                const prefetch = getToken({ force: true }).catch(() => null);
+                await sleep(toWindow);
+                const pre = await prefetch;
+                if (pre && pre.token) {
+                  pendingToken = pre.token; tokenAt = Date.now();
+                  log("预取票就绪", { ms: Date.now() - tPrefetch, len: pre.token.length });
+                } else {
+                  log("预取票失败，下一发现场取", { ms: Date.now() - tPrefetch });
+                }
               } else {
-                log("预取票失败，下一发现场取", { ms: Date.now() - tPrefetch });
+                log("已进入新的码窗口，立刻重打", { lastError: r.message });
+                await sleep(120);
               }
             }
           } catch (e) {
@@ -849,6 +873,7 @@
     status: () => JSON.stringify({ phase: S.phase, running: S.running, clock: S.clockOffset, last: S.last })
   };
 })();
+
 
 
 
