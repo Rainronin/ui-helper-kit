@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.18
+// @version      1.1.19
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -23,7 +23,7 @@
   const TOKEN_KEY = "xinghe-auth-token-v1";
   const STORE_KEY = "gsbot:cfg:v1";
   const LOG_LIMIT = 300;
-  const VERSION = "1.1.18";
+  const VERSION = "1.1.19";
   const TOKEN_MAX_AGE_MS = 240000;   // Turnstile 票超过 240s 视为临期，不再复用
   const TOKEN_RENEW_MS = 210000;     // 蹲池子期间备用票超过 210s 自动续新票
 
@@ -36,28 +36,40 @@
     at: "00:00:00",           // 目标时间
     prewarmSec: 90,           // 提前多少秒预热 token（留足人工勾选人机验证的时间）
     minGapMs: 2500,           // 两次提交之间的最小间隔，避免高频触发人机验证
-    maxShotsPerWindow: 2,     // 单个 30s TOTP 窗口内最多打几发（2 = 正常1发+同码补1刀，防连续 reset 降级）
+    maxShotsPerWindow: 4,     // 单个 30s TOTP 窗口内最多打几发（未降级 4 发打满窗口；一旦转人工自动降档回 2 发）
     dryRun: true,             // 模拟运行：停在提交前
     stopOnFirstSuccess: true,
     maxAccounts: 1,
-    maxAttempts: 30,          // 最大总尝试发数
+    maxAttempts: 120,         // 最大总尝试发数（成交或额度耗尽会自动停）
     quotaBuffer: 0.95,        // 重试且额度小于账户可用量时，用 95% 额度吸收并发缩水
     retryDelayMs: 1000,
     maxTurnstileRetry: 3,     // token 被判失效时最多重试几次
+    cfgVer: 2,                // 配置迁移版本号
     words: [],                // 12 词助记词：不写进脚本，只存本机 localStorage["gsbot:words"]
     totpSecret: ""            // base32；只存本机 localStorage
   };
 
-  const loadCfg = () => {
-    try { return Object.assign({}, DEFAULT_CFG, JSON.parse(localStorage.getItem(STORE_KEY) || "{}")); }
-    catch (e) { return Object.assign({}, DEFAULT_CFG); }
-  };
   const saveCfg = (c) => {
     try {
       const copy = Object.assign({}, c);
       delete copy.words; // 助记词独立存于 gsbot:words
       localStorage.setItem(STORE_KEY, JSON.stringify(copy));
     } catch (e) {}
+  };
+  const loadCfg = () => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORE_KEY) || "{}");
+      const c = Object.assign({}, DEFAULT_CFG, raw);
+      // 一次性迁移旧版缓存中的过时默认值，避免覆盖新版推荐配置
+      if (!raw.cfgVer || Number(raw.cfgVer) < 2) {
+        if (Number(c.prewarmSec || 0) < 30) c.prewarmSec = DEFAULT_CFG.prewarmSec;
+        if (Number(c.maxAttempts || 0) === 30) c.maxAttempts = DEFAULT_CFG.maxAttempts;
+        if (Number(c.maxShotsPerWindow || 0) === 2) c.maxShotsPerWindow = DEFAULT_CFG.maxShotsPerWindow;
+        c.cfgVer = 2;
+        saveCfg(c);
+      }
+      return c;
+    } catch (e) { return Object.assign({}, DEFAULT_CFG); }
   };
 
   const CFG = loadCfg();
@@ -78,7 +90,8 @@
     accounts: [],
     target: 0,
     quotaMax: null,
-    lastSubmitAt: 0
+    lastSubmitAt: 0,
+    tsDegraded: false
   };
   const now = () => Date.now() + S.clockOffset;
 
@@ -338,8 +351,9 @@
       }
       if (!warned && Date.now() - t0 > 8000) {
         warned = true;
+        S.tsDegraded = true;
         beep(520, 220);
-        log("⚠️ 人机验证可能转成人工模式：请在页面上勾选“请验证您是真人”，脚本会继续等待");
+        log("⚠️ 人机验证可能转成人工模式：请在页面上勾选“请验证您是真人”，脚本会继续等待（单窗发数自动降档至 2）");
       }
     }
     throw new Error("等不到 Turnstile token（页面需在前台；若为人工勾选请手动完成）");
@@ -622,6 +636,7 @@
 
     S.running = true;
     S.phase = "running";
+    S.tsDegraded = false;
     const gen = (window.__gsGen = (window.__gsGen || 0) + 1);
     const stale = () => window.__gsGen !== gen;
     const results = [];
@@ -812,7 +827,7 @@
       }
 
       const FATAL = ["COMMON_UNAUTHENTICATED", "GS_SELL_MIN_QTY", "GS_SELL_ACCOUNT", "GS_SELL_AMOUNT", "GS_SELL_SON_ID", "GS_SELL_DISABLED"];
-      const maxPerWin = Math.max(1, Number(CFG.maxShotsPerWindow || 2));
+      const baseMaxPerWin = Math.max(1, Number(CFG.maxShotsPerWindow || 4));
 
       for (const acc of cands) {
         let tsFail = 0;
@@ -865,11 +880,21 @@
             // 兜底：若服务端明确报 Google 码错误（极端跨窗或时钟偏移），重新校时并等下一 30s 窗口
             if (/GOOGLE/i.test(msgStr)) {
               const waitNext = otpRemainMs() + 120;
+              const wakeAt = now() + waitNext;
               log("Google 码被拒，重新校时并等下一窗口 " + (waitNext / 1000).toFixed(1) + "s");
               const pf = getToken({ force: true, isStale: stale }).catch(() => null);
-              if (!(await sleep(waitNext, stale))) return "superseded";
-              const tok = await pf;
+              let prepJob = null;
+              if (waitNext > 2200) {
+                if (!(await sleepUntil(wakeAt - 2000, stale))) return "superseded";
+                prepJob = prepare(6000).catch(() => null);
+                if (!(await sleepUntilTight(wakeAt, stale))) return "superseded";
+              } else {
+                prepJob = prepare(6000).catch(() => null);
+                if (!(await sleepUntilTight(wakeAt, stale))) return "superseded";
+              }
+              const [tok, pPre] = await Promise.all([pf, prepJob]);
               if (tok && tok.token) readyTok = { token: tok.token, at: Date.now(), ms: tok.ms };
+              if (pPre) nextPrep = pPre;
               continue;
             }
 
@@ -880,12 +905,13 @@
             }
 
             // BUSY / SETTLING / 网络异常：Google 码在 30s 窗口内可重复使用！
-            // 若当前 30s 窗口还未打满 maxPerWin（默认 2 发），并行换新票 + 刷 prepare 后同窗直接补刀；
-            // 若当前窗口已打满 2 发，则并行预取新票等到下一 30s 窗口一开即发，避免连续高频 reset 把 Turnstile 打成人工勾选。
+            // 未发生人机降级时单窗最多打 baseMaxPerWin（默认 4 发）把 30s 窗口打满；
+            // 一旦触发人工验证警告，自动降档回 2 发/窗保护风控；打满后在跨窗前 2s 并行预取新票 + prepare，跨窗 0ms 瞬发。
             const curW = otpWin();
-            const canShootSameWin = (winTracker.win !== curW) || (winTracker.shots < maxPerWin);
+            const curMaxWin = S.tsDegraded ? Math.min(2, baseMaxPerWin) : baseMaxPerWin;
+            const canShootSameWin = (winTracker.win !== curW) || (winTracker.shots < curMaxWin);
             if (canShootSameWin && otpRemainMs() >= 4500) {
-              log("同窗口补刀准备（并行换新票 + 刷新抽题序号）…", { lastError: r.message });
+              log("同窗口补刀准备（并行换新票 + 刷新抽题序号）…", { lastError: r.message, cap: curMaxWin });
               const tPf = Date.now();
               const [tokR, pR] = await Promise.allSettled([
                 getToken({ force: true, isStale: stale }),
@@ -902,17 +928,28 @@
             } else {
               const toWindow = Math.max((winTracker.win === curW ? otpRemainMs() + 80 : 0), (CFG.minGapMs || 2500) - (now() - S.lastSubmitAt));
               if (toWindow > 0) {
-                log("本窗口已打满，等下一窗口 " + (toWindow / 1000).toFixed(1) + "s（并行预取新票）", { lastError: r.message });
+                log("本窗口已打满，等下一窗口 " + (toWindow / 1000).toFixed(1) + "s（并行预取新票与抽题）", { lastError: r.message, cap: curMaxWin });
                 const tPf = Date.now();
+                const wakeAt = now() + toWindow;
                 const pf = getToken({ force: true, isStale: stale }).catch(() => null);
-                if (!(await sleep(toWindow, stale))) return "superseded";
-                const pre = await pf;
+                let prepJob = null;
+                if (toWindow > 2200) {
+                  if (!(await sleepUntil(wakeAt - 2000, stale))) return "superseded";
+                  prepJob = prepare(6000).catch(() => null);
+                  if (!(await sleepUntilTight(wakeAt, stale))) return "superseded";
+                } else {
+                  prepJob = prepare(6000).catch(() => null);
+                  if (!(await sleepUntilTight(wakeAt, stale))) return "superseded";
+                }
+                const [pre, pPre] = await Promise.all([pf, prepJob]);
+                if (stale()) return "superseded";
                 if (pre && pre.token) {
                   readyTok = { token: pre.token, at: Date.now(), ms: pre.ms };
-                  log("预取票就绪", { ms: Date.now() - tPf, len: pre.token.length });
+                  log("预取票就绪", { ms: Date.now() - tPf, len: pre.token.length, hasPrep: !!pPre });
                 } else {
-                  log("预取票失败，下一发现场取", { ms: Date.now() - tPf });
+                  log("预取票失败，下一发现场取", { ms: Date.now() - tPf, hasPrep: !!pPre });
                 }
+                if (pPre) nextPrep = pPre;
               }
             }
           } catch (e) {
@@ -999,7 +1036,7 @@
     <input id="gsbot-fixed" style="flex:0 0 78px" placeholder="数量"></div>
   <div class="gsbot-row"><label>模式</label>
     <select id="gsbot-dry"><option value="1">模拟（不提交）</option><option value="0">真实提交</option></select></div>
-  <div class="gsbot-row"><label>重试次数</label><input id="gsbot-attempts" title="最大总提交尝试发数（默认 30）"></div>
+  <div class="gsbot-row"><label>重试次数</label><input id="gsbot-attempts" title="最大总提交尝试发数（默认 120）"></div>
   <div class="gsbot-row"><label>TOTP 种子</label><input id="gsbot-secret" type="password" placeholder="base32，只存本机"></div>
   <div class="gsbot-row"><label>助记词</label><input id="gsbot-words" placeholder="12 个词，空格分隔（只存本机）"></div>
   <div class="gsbot-btns"><button id="gsbot-load">拉取账户</button><button id="gsbot-fix">修复人机验证</button></div>
