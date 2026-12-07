@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         UI Helper
 // @namespace    local.ui.helper
-// @version      1.1.19
+// @version      1.1.20
 // @description  Personal page helper for form filling and scheduled actions.
 // @match        https://gs2027.com/*
 // @run-at       document-idle
@@ -23,7 +23,7 @@
   const TOKEN_KEY = "xinghe-auth-token-v1";
   const STORE_KEY = "gsbot:cfg:v1";
   const LOG_LIMIT = 300;
-  const VERSION = "1.1.19";
+  const VERSION = "1.1.20";
   const TOKEN_MAX_AGE_MS = 240000;   // Turnstile 票超过 240s 视为临期，不再复用
   const TOKEN_RENEW_MS = 210000;     // 蹲池子期间备用票超过 210s 自动续新票
 
@@ -91,7 +91,8 @@
     target: 0,
     quotaMax: null,
     lastSubmitAt: 0,
-    tsDegraded: false
+    tsDegraded: false,
+    tsFastStreak: 0
   };
   const now = () => Date.now() + S.clockOffset;
 
@@ -339,6 +340,7 @@
     const t0 = Date.now();
     try { window.turnstile.reset(); } catch (e) {}
     let warned = false;
+    let degraded = false;
     const limit = opts.timeoutMs || 90000;
     while (Date.now() - t0 < limit) {
       if (!(await sleep(200, isStale))) throw new Error("已停止");
@@ -347,13 +349,32 @@
       }
       const v = curToken();
       if (v && v !== before && !usedTokens.has(v)) {
-        return { token: v, ms: Date.now() - t0 };
+        const ms = Date.now() - t0;
+        if (ms > 13000) {
+          S.tsDegraded = true;
+          S.tsFastStreak = 0;
+        } else if (ms <= 6500) {
+          S.tsFastStreak = (S.tsFastStreak || 0) + 1;
+          if (S.tsDegraded && S.tsFastStreak >= 4) {
+            S.tsDegraded = false;
+            log("Turnstile 连续 4 次极速静默出票，单窗发数恢复至 " + Math.max(1, Number(CFG.maxShotsPerWindow || 4)));
+          }
+        } else {
+          S.tsFastStreak = 0;
+        }
+        return { token: v, ms };
       }
-      if (!warned && Date.now() - t0 > 8000) {
+      const elapsed = Date.now() - t0;
+      if (!warned && elapsed > 8000) {
         warned = true;
-        S.tsDegraded = true;
         beep(520, 220);
-        log("⚠️ 人机验证可能转成人工模式：请在页面上勾选“请验证您是真人”，脚本会继续等待（单窗发数自动降档至 2）");
+        log("⚠️ 人机验证耗时 >8s：若出现勾选框请手动点击，脚本会继续等待");
+      }
+      if (!degraded && elapsed > 13000) {
+        degraded = true;
+        S.tsDegraded = true;
+        S.tsFastStreak = 0;
+        log("人机验证耗时 >13s（疑似转人工），单窗发数暂降档至 2，连续 4 次快票后自动恢复");
       }
     }
     throw new Error("等不到 Turnstile token（页面需在前台；若为人工勾选请手动完成）");
@@ -637,6 +658,7 @@
     S.running = true;
     S.phase = "running";
     S.tsDegraded = false;
+    S.tsFastStreak = 0;
     const gen = (window.__gsGen = (window.__gsGen || 0) + 1);
     const stale = () => window.__gsGen !== gen;
     const results = [];
